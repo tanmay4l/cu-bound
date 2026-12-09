@@ -38,6 +38,10 @@ structure Code where
   entry : Nat
   /-- The most accounts the input holds: the runtime's limit (`maxInstrAccounts`, 255) unless told less. -/
   maxAccounts : Nat := 255
+  /-- The read-only region the VM maps (`Executor`: `image.extract 0 rodataSz`), never written. -/
+  rodata : ByteArray := .empty
+  /-- Subtracted from a `callx` address before dividing by 8 (`Elf.Loaded.toProgram`). -/
+  textOff : Nat := 0
 
 /-- Load an ELF with the model's loader. -/
 def Code.load (bytes : ByteArray) : Except String Code := do
@@ -45,7 +49,23 @@ def Code.load (bytes : ByteArray) : Except String Code := do
     { rejectBroken := false, minVersion := 0, maxVersion := 4, isSyscall := fun k => (syscallName? k).isSome }
   match Elf.load cfg bytes with
   | .error e => throw s!"the loader rejects this ELF (error code {e.code})"
-  | .ok l => return { version := l.version, text := l.textWords, entry := l.entryPc }
+  | .ok l =>
+    return { version := l.version, text := l.textWords, entry := l.entryPc,
+             rodata := l.image.extract 0 l.rodataSz,
+             textOff := if l.version.lowerRodataVaddr then 0 else l.textOff }
+
+/-- `sz` bytes (little-endian) of the read-only region at virtual address `addr`, as `Memory.translate` maps it:
+    region 0 from sBPF v3, region 1 before. `none` outside it. -/
+def Code.readRo (c : Code) (addr : UInt64) (sz : Nat) : Option UInt64 :=
+  let region := (addr >>> 32).toNat
+  let off := (addr &&& 0xffffffff).toNat
+  if region != (if c.version.lowerRodataVaddr then 0 else 1) || off + sz > c.rodata.size then none
+  else some ((List.range sz).foldr (fun i acc => (acc <<< 8) ||| (c.rodata.get! (off + i)).toUInt64) 0)
+
+/-- Where a `callx` to `vaddr` goes (`Vm.lean`: region 1, `((vaddr &&& 0xffffffff) - textOff) / 8`), if in the text. -/
+def Code.callxTarget (c : Code) (vaddr : UInt64) : Option Nat :=
+  let target := ((vaddr &&& 0xffffffff) - UInt64.ofNat c.textOff).toNat / 8
+  if (vaddr >>> 32).toNat != 1 || target ≥ c.text.size then none else some target
 
 /-- The instruction at `pc`, decoded as the VM decodes it. -/
 def Code.instr? (c : Code) (pc : Nat) : Option Instr := do

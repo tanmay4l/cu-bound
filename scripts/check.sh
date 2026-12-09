@@ -22,8 +22,8 @@ expect() { # accounts elf expected-text label
 expect 0 "$1" "at most 4 compute units, syscall charges included" "counter, no account: 4 CU"
 expect 1 "$1" "at most 51 compute units, syscall charges included" "counter, one account: 51 CU"
 if [ $# -ge 2 ]; then
-  expect 255 "$2/falcon_verifier_lean.so" "at most 494285 compute units" "falcon verifier: 494,285 CU plus CPI"
-  expect 1 "$2/falcon_verifier_lean.so" "at most 491745 compute units, syscall charges included" \
-    "falcon verifier, one account: 491,745 CU"
+  expect 255 "$2/falcon_verifier_lean.so" "at most 488153 compute units" "falcon verifier: 488,153 CU plus CPI"
+  expect 1 "$2/falcon_verifier_lean.so" "at most 485613 compute units, syscall charges included" \
+    "falcon verifier, one account: 485,613 CU"
   expect 255 "$2/falcon_guard_lean.so" "at most 194069 compute units" "falcon guard: 194,069 CU plus CPIs and hashes"
 fi

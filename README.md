@@ -58,8 +58,8 @@ From [falcon-lean](https://github.com/tanmay4l/falcon-lean):
 
 | Program | Size | Bound | Time |
 | --- | --- | --- | --- |
-| Falcon-512 verifier, one account | 2,952 instructions | 491,745 CU, all charges included | 3 s |
-| Falcon-512 verifier, any input | | 494,285 CU plus one CPI (the stage path) | 12 s |
+| Falcon-512 verifier, one account | 2,952 instructions | 485,613 CU, all charges included | 3 s |
+| Falcon-512 verifier, any input | | 488,153 CU plus one CPI (the stage path) | 12 s |
 | Falcon guard, any input | 3,472 instructions | 194,069 CU plus its CPIs and two hash charges | 3 s |
 
 Measured verifies use up to about 204,000 CU. The gap is real: hash-to-point may squeeze up to 32 Keccak blocks
@@ -87,7 +87,7 @@ scripts/check.sh counter.so                            # regression against the 
 
 ```
 falcon_verifier_lean.so: sBPF v3, 2952 words, entry pc 0, 37 functions
-whole program, from the entry point: at most 494285 compute units, plus what these syscalls charge beyond what this
+whole program, from the entry point: at most 488153 compute units, plus what these syscalls charge beyond what this
 program determines: sol_invoke_signed_c (pc 980), sol_invoke_signed_c (pc 897)
 ```
 

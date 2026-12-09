@@ -42,6 +42,9 @@ inductive Val where
   | known (v : UInt64)
   /-- A value in `[lo, hi]` (unsigned, `lo < hi`, not the whole range). -/
   | range (lo hi : UInt64)
+  /-- One of `lo, lo + k, lo + 2k, ..., hi` (`k ≥ 2`, `lo < hi`, `hi - lo` a multiple of `k`): an offset or count
+      stepped by an element size. -/
+  | steps (lo hi k : UInt64)
   /-- The function's frame pointer (`r10` at entry) plus `off`. -/
   | frame (off : Int)
   /-- The pointer argument register `i` held at entry, plus `off`. -/
@@ -59,12 +62,40 @@ namespace Val
 def bounds : Val → Option (UInt64 × UInt64)
   | .known v => some (v, v)
   | .range lo hi => some (lo, hi)
+  | .steps lo hi _ => some (lo, hi)
   | .unknown => some (0, maxU64)
   | _ => none
 
 /-- The value for a range: known when it is one point, unknown when it is everything. -/
 def ofBounds (lo hi : UInt64) : Val :=
   if lo == hi then .known lo else if lo == 0 && hi == maxU64 then .unknown else .range lo hi
+
+/-- A non-pointer value as `(lo, hi, k)`: every value it may hold is `lo + i·k` up to `hi` (`k = 0`: just `lo`). -/
+def lattice : Val → Option (Nat × Nat × Nat)
+  | .known v => some (v.toNat, v.toNat, 0)
+  | .range lo hi => some (lo.toNat, hi.toNat, 1)
+  | .steps lo hi k => some (lo.toNat, hi.toNat, k.toNat)
+  | .unknown => some (0, 2 ^ 64 - 1, 1)
+  | _ => none
+
+/-- The value for `lo, lo + k, ...` up to `hi` (`hi` rounded down onto the lattice); unknown past 64 bits. -/
+def ofLattice (lo hi k : Nat) : Val :=
+  if hi ≥ 2 ^ 64 || lo > hi then .unknown
+  else if k ≤ 1 then ofBounds (UInt64.ofNat lo) (UInt64.ofNat hi)
+  else
+    let hi' := lo + (hi - lo) / k * k
+    if hi' == lo then .known (UInt64.ofNat lo) else .steps (UInt64.ofNat lo) (UInt64.ofNat hi') (UInt64.ofNat k)
+
+/-- The part of a value's lattice within `[lo, hi]`, or `none` when it is empty. -/
+def clamp (v : Val) (lo hi : Nat) : Option Val := do
+  let (b, top, k) ← v.lattice
+  let lo := max lo b
+  let hi := min hi top
+  if lo > hi then none else
+  if k == 0 then (if lo ≤ b && b ≤ hi then some v else none) else
+  let up := b + (lo - b + k - 1) / k * k
+  let down := b + (hi - b) / k * k
+  if up > down then none else some (ofLattice up down k)
 
 def isPtr : Val → Bool
   | .frame _ | .arg _ _ | .within _ => true
@@ -256,8 +287,11 @@ def Effects.join (a b : Effects) : Effects :=
 /-- A range containing both values (unknown for pointers). -/
 def joinRange (a b : Val) : Val :=
   if a == b then a else
-  match a.bounds, b.bounds with
-  | some (l1, h1), some (l2, h2) => Val.ofBounds (min l1 l2) (max h1 h2)
+  match a.lattice, b.lattice with
+  | some (l1, h1, k1), some (l2, h2, k2) =>
+    -- Both lattices lie on the one through the lower start with the gcd of the strides and of the starts' distance.
+    let lo := min l1 l2
+    Val.ofLattice lo (max h1 h2) (Nat.gcd (Nat.gcd k1 k2) (max l1 l2 - lo))
   | _, _ => .unknown
 
 /-- `a` then `b`: `b`'s definite values override `a`'s, and a write of `b` without a definite value ends `a`'s. -/
@@ -287,23 +321,28 @@ def operand (s : AState) : Operand → Val
   | .imm i => .known (sx32 i)
 
 /-- Unsigned range arithmetic for the operations whose result range is simple, when nothing wraps; else unknown. -/
-def rangeAlu (op : AluOp) (a b : UInt64 × UInt64) : Val :=
-  let max64 : Nat := 2 ^ 64 - 1
-  let (la, ha, lb, hb) := (a.1.toNat, a.2.toNat, b.1.toNat, b.2.toNat)
-  let mk (lo hi : Nat) : Val := if hi ≤ max64 then Val.ofBounds (UInt64.ofNat lo) (UInt64.ofNat hi) else .unknown
+def rangeAlu (op : AluOp) (a b : Nat × Nat × Nat) : Val :=
+  let (la, ha, ka) := a
+  let (lb, hb, kb) := b
+  let mk (lo hi : Nat) : Val := Val.ofLattice lo hi 1
   -- Adding a constant at or above 2^63 is subtracting its two's complement (`x + (2^64 - d) = x - d` mod 2^64): exact
-  -- when nothing goes below zero. Likewise subtracting one is adding.
+  -- when nothing goes below zero. Likewise subtracting one is adding. A stride survives adding a constant, and sums
+  -- step by the gcd of their strides.
   let neg (x : Nat) : Nat := 2 ^ 64 - x
   match op with
   | .add =>
-    if lb == hb && lb ≥ 2 ^ 63 then (if la ≥ neg lb then mk (la - neg lb) (ha - neg lb) else .unknown)
-    else if la == ha && la ≥ 2 ^ 63 then (if lb ≥ neg la then mk (lb - neg la) (hb - neg la) else .unknown)
-    else mk (la + lb) (ha + hb)
+    if lb == hb && lb ≥ 2 ^ 63 then (if la ≥ neg lb then Val.ofLattice (la - neg lb) (ha - neg lb) ka else .unknown)
+    else if la == ha && la ≥ 2 ^ 63 then (if lb ≥ neg la then Val.ofLattice (lb - neg la) (hb - neg la) kb else .unknown)
+    else Val.ofLattice (la + lb) (ha + hb) (Nat.gcd ka kb)
   | .sub =>
-    if lb == hb && lb ≥ 2 ^ 63 then mk (la + neg lb) (ha + neg lb)
-    else if la ≥ hb then mk (la - hb) (ha - lb) else .unknown
-  | .mul => mk (la * lb) (ha * hb)
-  | .lsh => if lb == hb && lb < 64 then mk (la <<< lb) (ha <<< lb) else .unknown
+    if lb == hb && lb ≥ 2 ^ 63 then Val.ofLattice (la + neg lb) (ha + neg lb) ka
+    else if la ≥ hb then Val.ofLattice (la - hb) (ha - lb) (Nat.gcd ka kb) else .unknown
+  -- A product by a constant steps by the constant times the stride.
+  | .mul =>
+    if lb == hb then Val.ofLattice (la * lb) (ha * lb) (ka * lb)
+    else if la == ha then Val.ofLattice (la * lb) (la * hb) (kb * la)
+    else mk (la * lb) (ha * hb)
+  | .lsh => if lb == hb && lb < 64 then Val.ofLattice (la <<< lb) (ha <<< lb) (ka <<< lb) else .unknown
   | .rsh => if lb == hb && lb < 64 then mk (la >>> lb) (ha >>> lb) else .unknown
   -- `a &&& b` is at most each of them.
   | .and => mk 0 (min ha hb)
@@ -339,7 +378,7 @@ def alu (v : SbpfVersion) (w : Width) (op : AluOp) (isImm : Bool) (d s : Val) : 
     if p.isPtr && !x.isPtr then (some p.shiftAny, none)
     else if x.isPtr && !p.isPtr then (some x.shiftAny, none)
     else if p.isPtr then (some .unknown, some p) else
-    match d.bounds, s.bounds with
+    match d.lattice, s.lattice with
     | some a, some b => (some (rangeAlu op a b), none)
     | _, _ => (some .unknown, none)
   | .w64, .sub, p, x =>
@@ -348,13 +387,13 @@ def alu (v : SbpfVersion) (w : Width) (op : AluOp) (isImm : Bool) (d s : Val) : 
     -- The distance between two pointers is a number; neither pointer is lost.
     else if p.isPtr && x.isPtr then (some .unknown, none)
     else if x.isPtr then (some .unknown, some x) else
-    match d.bounds, s.bounds with
+    match d.lattice, s.lattice with
     | some a, some b => (some (rangeAlu op a b), none)
     | _, _ => (some .unknown, none)
   | _, _, p, _ =>
     if p.isPtr then (some .unknown, some p) else
     if s.isPtr then (some .unknown, some s) else
-    match w, d.bounds, s.bounds with
+    match w, d.lattice, s.lattice with
     | .w64, some a, some b => (some (if swapped then .unknown else rangeAlu op a b), none)
     | _, _, _ => (some .unknown, none)
 
@@ -376,7 +415,8 @@ def refine (w : Width) (c : Cond) (d s : Val) : Option (Option Val × Option Val
     | .slt => if fits signedLim then some .lt else none
     | .sle => if fits signedLim then some .le else none
     | .set => none
-  let side (lo hi : UInt64) : Option Val := if lo ≤ hi then some (Val.ofBounds lo hi) else none
+  -- The values of `d` within `[lo, hi]`, on its lattice (a strided value keeps its stride).
+  let side (lo hi : UInt64) : Option Val := if lo ≤ hi then d.clamp lo.toNat hi.toNat else none
   match c with
   | .ge => some (side (max ld ls) hd, if hs == 0 then none else side ld (min hd (hs - 1)))
   | .gt => some (if ls == maxU64 then none else side (max ld (ls + 1)) hd, side ld (min hd hs))
@@ -384,7 +424,7 @@ def refine (w : Width) (c : Cond) (d s : Val) : Option (Option Val × Option Val
   | .le => some (side ld (min hd hs), if ls == maxU64 then none else side (max ld (ls + 1)) hd)
   | .eq | .ne =>
     if ls != hs then none else
-    let eqSide := if ld ≤ ls && ls ≤ hd then some (Val.known ls) else none
+    let eqSide := d.clamp ls.toNat ls.toNat
     let neSide := if ld == ls && hd == ls then none
       else if ld == ls then side (ld + 1) hd else if hd == ls then side ld (hd - 1) else some d
     some (if c == .eq then (eqSide, neSide) else (neSide, eqSide))
@@ -501,7 +541,7 @@ def storeEffect (s : AState) (ptr : Val) (off : Int) (sz : MemSz) (value : Val) 
     | _ => leak s1 {}
   -- Somewhere behind an argument pointer: everything known there may have changed.
   | .within (some i) => leak (s.forgetArg i) { clobbers := [i] }
-  | .known _ | .range _ _ => leak s {}
+  | .known _ | .range _ _ | .steps _ _ _ => leak s {}
   -- Anywhere: the frame if its address is stored somewhere, and any lost argument region.
   | .unknown => leak (if s.escaped || s.selfPtrs then s.escape else s) { clobbers := s.lost }
 
@@ -560,7 +600,11 @@ def Code.step (c : Code) (pc : Nat) (s : AState) : Step :=
         | .arg i o, .q => (s.argMem.lookup (i, o + (sx16 off).toInt64.toInt)).getD .unknown
         -- The one input assumption: the input region starts with the instruction's account count, which the
         -- runtime keeps at most `maxInstrAccounts` (`Svm/Spec/Runtime/Serialize.lean`).
-        | .known a, .q => if a + sx16 off == inputRegionStart then Val.ofBounds 0 (UInt64.ofNat c.maxAccounts) else .unknown
+        | .known a, .q =>
+          if a + sx16 off == inputRegionStart then Val.ofBounds 0 (UInt64.ofNat c.maxAccounts)
+          else ((c.readRo (a + sx16 off) 8).map Val.known).getD .unknown
+        -- The read-only region never changes: a load from a known address there is known (vtables, constants).
+        | .known a, sz => ((c.readRo (a + sx16 off) sz.bytes).map Val.known).getD .unknown
         -- Somewhere in a region: any value there, so a pointer if the region holds pointers (all into one region).
         | .within r, .q =>
           match ((s.storedPtrs r).filterMap (·.region.map (·.1))).eraseDups with
@@ -642,7 +686,15 @@ def Code.step (c : Code) (pc : Nat) (s : AState) : Step :=
       | .call target ret => .call target s ret
       | .syscall key ret => .syscall ((syscallName? key).getD s!"syscall {key}") s ret
       | _ => .fault
-    | .callx .. => .indirect
+    -- An indirect call through a known address (a vtable entry read from the read-only region) is a call.
+    | .callx d src imm =>
+      let r : Nat := if c.version.callxUsesSrcReg then src.val else if c.version.callxUsesDstReg then d.val
+        else (imm.toNat % 16)
+      match s.reg r with
+      | .known a => match c.callxTarget a with
+        | some target => .call target s (pc + 1)
+        | none => .fault
+      | _ => .indirect
     | .exit => .exit (s.reg 0)
 
 /-- How far past a pointer argument a callee is shown the caller's known values. -/
@@ -936,20 +988,22 @@ def widenWider (width : Nat) (s : AState) : AState :=
   -- Only wide ranges: a value a check has narrowed to a small range cannot keep growing, and is often what a later
   -- loop bound needs (a count checked to be at most 32).
   let w (v : Val) : Val := match v with
-    | .range lo hi => if (hi - lo).toNat ≥ width then .unknown else v
+    | .range lo hi | .steps lo hi _ => if (hi - lo).toNat ≥ width then .unknown else v
     | v => v
   { s with regs := s.regs.map w, slots := (s.slots.map (fun (o, v) => (o, w v))).filter (·.2 != .unknown),
            argMem := (s.argMem.map fun (k, v) => (k, w v)).filter (·.2 != .unknown) }
 
-def widen (s : AState) : AState := widenWider 4096 s
+def widen (s : AState) : AState := widenWider (2 ^ 32) s
 
-/-- Widening of the caller's memory: every value known behind argument pointers is forgotten, except pointers (a
-    store through a forgotten pointer could not be tracked). The function's own registers and stack slots, where loop
-    counters live (spilled or not), keep theirs.
+/-- Widening of the caller's memory: values known behind argument pointers that differ from what the first state at
+    this program counter knew are forgotten (they change around a loop); unchanged ones (a length, a limit) and pointers
+    (a store through a forgotten pointer could not be tracked) are kept. The function's own registers and stack slots,
+    where loop counters live, keep theirs.
     Applied only where states pile up (`widenMemAfter`), e.g. a loop saving a different value into memory on every
     iteration. Sound: forgetting is. -/
-def widenMem (s : AState) : AState :=
-  { s with argMem := s.argMem.filter (·.2.isPtr) }
+def widenMem (ref : List ((Nat × Int) × Val)) (s : AState) : AState :=
+  -- Values the first state here also had are kept: they did not change around the loop (a length, a limit).
+  { s with argMem := s.argMem.filter fun e => e.2.isPtr || ref.contains e }
 
 /-- States one program counter may take, in one function summary, before ranges in memory are widened. -/
 def widenMemAfter : Nat := 256
@@ -966,20 +1020,26 @@ def splitLimit : Nat := 8
 /-- A value worth splitting before a call: a small range in an argument register the callee's decisions depend on,
     or in the caller's slots a pointer argument shows the callee. Splitting is sound: the cases cover the range. -/
 def splitCandidate (rels : Std.HashMap Nat (Std.HashMap Nat Rel × Bool)) (callee : Nat) (s : AState) :
-    Option (Loc × UInt64 × UInt64) :=
+    Option (Loc × List UInt64) :=
   let calleeRel := ((rels.getD callee ({}, false)).1.getD callee Rel.all)
-  let small (v : Val) : Option (UInt64 × UInt64) :=
+  -- A value with at most `splitLimit` possibilities: the list of them.
+  let small (v : Val) : Option (List UInt64) :=
     match v with
-    | .range lo hi => if (hi - lo).toNat < splitLimit then some (lo, hi) else none
+    | .range _ _ | .steps _ _ _ =>
+      match v.lattice with
+      | some (lo, hi, k) =>
+        let n := (hi - lo) / (max k 1) + 1
+        if n ≤ splitLimit then some ((List.range n).map fun i => UInt64.ofNat (lo + i * max k 1)) else none
+      | none => none
     | _ => none
   let fromRegs := [1, 2, 3, 4, 5].findSome? fun i =>
-    if calleeRel.hasReg i then (small (s.reg i)).map fun (lo, hi) => (Loc.reg i, lo, hi) else none
+    if calleeRel.hasReg i then (small (s.reg i)).map fun vs => (Loc.reg i, vs) else none
   let fromSlots := [1, 2, 3, 4, 5].findSome? fun i =>
     match s.reg i with
     | .frame fo =>
       if s.escaped then none else
       s.slots.findSome? fun (o, v) =>
-        if fo ≤ o && o < fo + argWindow then (small v).map fun (lo, hi) => (Loc.slot o, lo, hi) else none
+        if fo ≤ o && o < fo + argWindow then (small v).map fun vs => (Loc.slot o, vs) else none
     | _ => none
   fromRegs.orElse fun _ => fromSlots
 
@@ -1012,9 +1072,9 @@ partial def Code.summarise (c : Code) (fn : Nat) (entry : AState) : M Summary :=
     | .next succs eff => pure (1, succs.map (fun (p, st) => (p, forget rels fn p st)), eff, none)
     | .call callee st ret =>
       match splitCandidate rels callee st with
-      | some (loc, lo, hi) =>
+      | some (loc, vs) =>
         -- Not an instruction: the same call, once per value of a small range.
-        let cases := (List.range ((hi - lo).toNat + 1)).map fun k => (pc, st.narrow loc (.known (lo + UInt64.ofNat k)))
+        let cases := vs.map fun v => (pc, st.narrow loc (.known v))
         pure (0, cases, {}, none)
       | none =>
         let (calleeSt, binds) := calleeEntry st
@@ -1068,6 +1128,8 @@ partial def Code.summarise (c : Code) (fn : Nat) (entry : AState) : M Summary :=
   let mut onStack : Std.HashSet (Nat × AState) := {}
   let mut pcCount : Std.HashMap Nat Nat := {}
   let mut pcStates : Std.HashMap Nat Nat := {}
+  -- The caller's memory as the first state at each program counter saw it.
+  let mut pcMem : Std.HashMap Nat (List ((Nat × Int) × Val)) := {}
   -- Frames: node, own cost, own effects, successors left, best result over finished successors.
   let mut stack : Array ((Nat × AState) × Nat × Effects × List (Nat × AState) × Option Res) := #[]
   let mut root : Option Res := none
@@ -1102,13 +1164,14 @@ partial def Code.summarise (c : Code) (fn : Nat) (entry : AState) : M Summary :=
         -- Too many states here: continue from the widened state instead (it may already be finished).
         let wide := (nxt.1, widen nxt.2)
         stack := stack.set! (stack.size - 1) (node, own, eff, wide :: rest, best)
-      else if pcStates.getD nxt.1 0 ≥ widenMemAfter && widenMem nxt.2 != nxt.2 then
-        let wide := (nxt.1, widenMem nxt.2)
+      else if pcStates.getD nxt.1 0 ≥ widenMemAfter && widenMem (pcMem.getD nxt.1 []) nxt.2 != nxt.2 then
+        let wide := (nxt.1, widenMem (pcMem.getD nxt.1 []) nxt.2)
         stack := stack.set! (stack.size - 1) (node, own, eff, wide :: rest, best)
       else
         let k := pcCount.getD nxt.1 0
         if k ≥ iterationCap then throw (.loop nxt.1)
         pcStates := pcStates.insert nxt.1 (pcStates.getD nxt.1 0 + 1)
+        if !pcMem.contains nxt.1 then pcMem := pcMem.insert nxt.1 nxt.2.argMem
         let (o, ss, e, ends) ← expand nxt
         stack := stack.push (nxt, o, e, ss, ends)
         onStack := onStack.insert nxt
