@@ -15,15 +15,49 @@ def describe : Verdict → String
   | .indirect pc => s!"indirect call (callx) at pc {pc}"
   | .unboundedCallee f => s!"calls fn@{f}, which has no bound"
 
-def main (args : List String) : IO UInt32 := do
-  let [path] := args | IO.eprintln "usage: cu-bound <program.so>"; return 2
+/-- `--disasm <program.so> <from> <to>`: the decoded instructions in a range, with their flow. -/
+def disasm (path : String) (lo hi : Nat) : IO UInt32 := do
   match Code.load (← IO.FS.readBinFile path) with
   | .error e => IO.eprintln e; return 1
   | .ok c =>
+    for pc in [lo:hi + 1] do
+      IO.println s!"{pc}: {repr (c.instr? pc)}  -> {repr (c.flow pc)}"
+    return 0
+
+def main (args : List String) : IO UInt32 := do
+  if let ["--disasm", path, lo, hi] := args then
+    return ← disasm path lo.toNat! hi.toNat!
+  -- `--max-accounts N`: assume the input holds at most N accounts (the runtime's limit is 255).
+  let (maxAccounts, args) := match args with
+    | "--max-accounts" :: n :: rest => (n.toNat!, rest)
+    | _ => (255, args)
+  let [path] := args | IO.eprintln "usage: cu-bound [--max-accounts N] <program.so> | --disasm <program.so> <from> <to>"; return 2
+  match Code.load (← IO.FS.readBinFile path) with
+  | .error e => IO.eprintln e; return 1
+  | .ok c =>
+    let c := { c with maxAccounts := min maxAccounts 255 }
     let vs := c.analyseAll
     IO.println s!"{path}: sBPF {repr c.version}, {c.text.size} words, entry pc {c.entry}, {vs.length} functions"
     let bounded := vs.filter fun (_, v) => match v with | .bounded .. => true | _ => false
     IO.println s!"bounded: {bounded.length} of {vs.length}"
     for (f, v) in vs do
       IO.println s!"  fn@{f}{if f == c.entry then " (entry)" else ""}: {describe v}"
+    let (r, nodes, perFn, trace) := c.bound (← IO.getEnv "CU_BOUND_TRACE").isSome
+    unless trace.isEmpty do
+      IO.println s!"  worst path of the entry function: {trace.toList}"
+    if (← IO.getEnv "CU_BOUND_STATS").isSome then
+      for (f, n, k) in (perFn.toArray.qsort (fun a b => a.2.1 > b.2.1)).toList.take 12 do
+        IO.println s!"  stats fn@{f}: {n} nodes, {k} entry states"
+    match r with
+    | .ok sm =>
+      IO.println s!"whole program, from the entry point: at most {sm.cu} instructions ({nodes} states explored)"
+      unless sm.eff.syscalls.isEmpty do
+        IO.println s!"  plus the charges of the syscalls it can reach: {", ".intercalate sm.eff.syscalls}"
+    | .error f =>
+      let why := match f with
+        | .loop pc => s!"a loop at pc {pc} whose counter is not known"
+        | .recursion fn => s!"recursion through fn@{fn}"
+        | .indirect pc => s!"an indirect call at pc {pc}"
+        | .budget => "the analysis budget ran out"
+      IO.println s!"whole program: no bound ({why}; {nodes} states explored)"
     return 0

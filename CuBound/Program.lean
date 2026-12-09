@@ -36,6 +36,8 @@ structure Code where
   version : SbpfVersion
   text : Array UInt64
   entry : Nat
+  /-- The most accounts the input holds: the runtime's limit (`maxInstrAccounts`, 255) unless told less. -/
+  maxAccounts : Nat := 255
 
 /-- Load an ELF with the model's loader. -/
 def Code.load (bytes : ByteArray) : Except String Code := do
