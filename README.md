@@ -67,7 +67,8 @@ account, and at most 51 CU with one. cu-bound, on the same ELF (`scripts/check.s
 
 ### On real programs
 
-From [falcon-lean](https://github.com/tanmay4l/falcon-lean):
+From falcon-lean, a Falcon-512 verifier and guard written in Lean (its repository is private; the same programs are
+deployed on Devnet, verifier `6Sq8H75LVtFwJRx7Ahf8JX8rAf9kwpp6Uo3ZNGvK5Gbq`, guard `4mFX3xLwiEb8jCj7ZSfm3KoVukB9L2wxrSwrdDa5WxJs`):
 
 | Program | Size | Bound | Time |
 | --- | --- | --- | --- |
