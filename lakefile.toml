@@ -1,0 +1,21 @@
+name = "cu-bound"
+version = "0.1.0"
+defaultTargets = ["CuBound", "cu-bound"]
+
+# Warnings fail the build.
+[leanOptions]
+warningAsError = true
+
+# The sBPF model (instructions, decoding, ELF loading, compute metering) is Asymmetric Research's lean-svm, which is
+# checked against Firedancer's conformance fixtures. Pinned; see PINS.
+[[require]]
+name = "svm"
+git = "https://github.com/asymmetric-research/lean-svm"
+rev = "4b2128c4b277dc7b3f54b4cb57f711cc53f7833a"
+
+[[lean_lib]]
+name = "CuBound"
+
+[[lean_exe]]
+name = "cu-bound"
+root = "Main"
