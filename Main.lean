@@ -48,7 +48,7 @@ def main (args : List String) : IO UInt32 := do
     let debugFn := (← IO.getEnv "CU_BOUND_DEBUG_FN").bind String.toNat?
     let budget := ((← IO.getEnv "CU_BOUND_BUDGET").bind String.toNat?).getD nodeBudget
     let debugPc := (← IO.getEnv "CU_BOUND_DEBUG_PC").bind String.toNat?
-    let (r, nodes, perFn, trace, entries) := c.bound (← IO.getEnv "CU_BOUND_TRACE").isSome debugFn budget debugPc
+    let (r, nodes, perFn, trace, entries, perPc) := c.bound (← IO.getEnv "CU_BOUND_TRACE").isSome debugFn budget debugPc
     for e in entries do
       IO.println s!"  entry state of fn@{debugFn.getD 0}: {repr e}"
     unless trace.isEmpty do
@@ -56,6 +56,8 @@ def main (args : List String) : IO UInt32 := do
     if (← IO.getEnv "CU_BOUND_STATS").isSome then
       for (f, n, k) in (perFn.toArray.qsort (fun a b => a.2.1 > b.2.1)).toList.take 12 do
         IO.println s!"  stats fn@{f}: {n} nodes, {k} entry states"
+      for (pc, n) in (perPc.toArray.qsort (fun a b => a.2 > b.2)).toList.take 12 do
+        IO.println s!"  stats pc {pc}: {n} nodes"
     match r with
     | .ok sm =>
       if sm.eff.unbounded.isEmpty then

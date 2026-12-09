@@ -67,6 +67,20 @@ def Flow.succs : Flow → List Nat
   | .exit => []
   | .fault => []
 
+/-- A syscall that never returns: `abort` and `sol_panic_` always fail (`Svm/Spec/Syscall/Util.lean`). -/
+def neverReturns (key : UInt32) : Bool :=
+  match syscallName? key with
+  | some "abort" | some "sol_panic_" => true
+  | _ => false
+
+/-- Where execution can continue within the function, given the functions that can return: a call to one that cannot
+    (a panic handler) ends the path, as `abort` does. Compiled code puts the next function right after such a call. -/
+def Code.succsWith (c : Code) (returns : Std.HashSet Nat) (pc : Nat) : List Nat :=
+  match c.flow pc with
+  | .call t r => if returns.contains t then [r] else []
+  | .syscall k r => if neverReturns k then [] else [r]
+  | f => f.succs
+
 /-- Every internal call target in the text, and the entry: the starts of functions. -/
 def Code.functions (c : Code) : List Nat := Id.run do
   let mut starts : Std.HashSet Nat := {}
@@ -74,5 +88,34 @@ def Code.functions (c : Code) : List Nat := Id.run do
   for pc in [0:c.text.size] do
     if let .call t _ := c.flow pc then starts := starts.insert t
   return starts.toList.mergeSort
+
+/-- Whether some path from `fn` reaches an `exit`, through calls only to functions in `returns`. -/
+partial def Code.reachesExit (c : Code) (returns : Std.HashSet Nat) (fn : Nat) : Bool := Id.run do
+  let mut seen : Std.HashSet Nat := {}
+  let mut work : List Nat := [fn]
+  while true do
+    match work with
+    | [] => break
+    | pc :: rest =>
+      work := rest
+      if seen.contains pc then continue
+      seen := seen.insert pc
+      if c.flow pc == .exit then return true
+      work := c.succsWith returns pc ++ work
+  return false
+
+/-- The functions that can return: the least set closed under "reaches an `exit` calling only functions in it". A
+    function every path of which panics, aborts or faults is not in it. -/
+partial def Code.returning (c : Code) : Std.HashSet Nat := Id.run do
+  let fns := c.functions
+  let mut ret : Std.HashSet Nat := {}
+  let mut changed := true
+  while changed do
+    changed := false
+    for f in fns do
+      if !ret.contains f && c.reachesExit ret f then
+        ret := ret.insert f
+        changed := true
+  return ret
 
 end CuBound

@@ -305,7 +305,13 @@ def rangeAlu (op : AluOp) (a b : UInt64 × UInt64) : Val :=
   | .mul => mk (la * lb) (ha * hb)
   | .lsh => if lb == hb && lb < 64 then mk (la <<< lb) (ha <<< lb) else .unknown
   | .rsh => if lb == hb && lb < 64 then mk (la >>> lb) (ha >>> lb) else .unknown
-  | .and => if lb == hb then mk 0 (min ha hb) else .unknown
+  -- `a &&& b` is at most each of them.
+  | .and => mk 0 (min ha hb)
+  -- `a ||| b` is at least each of them; `a ||| b` and `a ^^^ b` have no bit above the highest of either.
+  | .or => mk (max la lb) (2 ^ (Nat.log2 (max ha hb) + 1) - 1)
+  | .xor => mk 0 (2 ^ (Nat.log2 (max ha hb) + 1) - 1)
+  -- Unsigned division by a known nonzero value (`aluEval`: `d / s`; zero faults).
+  | .div => if lb == hb && lb > 0 then mk (la / lb) (ha / lb) else .unknown
   | .mod => if lb == hb && lb > 0 then (if ha < lb then mk la ha else mk 0 (lb - 1)) else .unknown
   | _ => .unknown
 
@@ -640,7 +646,7 @@ def Code.step (c : Code) (pc : Nat) (s : AState) : Step :=
     | .exit => .exit (s.reg 0)
 
 /-- How far past a pointer argument a callee is shown the caller's known values. -/
-def argWindow : Int := 1024
+def argWindow : Int := callWindow
 
 /-- A callee's entry state, and what each of its argument regions is in the caller (`arg j 0` in the callee is the
     caller's pointer bound to `j`).
@@ -848,6 +854,8 @@ structure Memo where
   budget : Nat := 20_000_000
   /-- Nodes visited per function, and distinct entry states summarised per function (for reporting). -/
   perFn : Std.HashMap Nat (Nat × Nat) := {}
+  /-- Nodes visited per program counter (for reporting). -/
+  perPc : Std.HashMap Nat Nat := {}
   /-- Entry states seen for one function (debugging). -/
   debugFn : Option Nat := none
   debugPc : Option Nat := none
@@ -924,14 +932,16 @@ def forget (rels : Std.HashMap Nat (Std.HashMap Nat Rel × Bool)) (fn pc : Nat) 
 /-- Widening: wide ranges become unknown (known values, small ranges, pointers and the frame are kept). Applied where states pile up, so
     values that vary without bound (a read position advanced by data) stop multiplying states. Sound: unknown contains
     every range. -/
-def widen (s : AState) : AState :=
+def widenWider (width : Nat) (s : AState) : AState :=
   -- Only wide ranges: a value a check has narrowed to a small range cannot keep growing, and is often what a later
   -- loop bound needs (a count checked to be at most 32).
   let w (v : Val) : Val := match v with
-    | .range lo hi => if (hi - lo).toNat ≥ 4096 then .unknown else v
+    | .range lo hi => if (hi - lo).toNat ≥ width then .unknown else v
     | v => v
   { s with regs := s.regs.map w, slots := (s.slots.map (fun (o, v) => (o, w v))).filter (·.2 != .unknown),
            argMem := (s.argMem.map fun (k, v) => (k, w v)).filter (·.2 != .unknown) }
+
+def widen (s : AState) : AState := widenWider 4096 s
 
 /-- Widening of the caller's memory: every value known behind argument pointers is forgotten, except pointers (a
     store through a forgotten pointer could not be tracked). The function's own registers and stack slots, where loop
@@ -982,8 +992,9 @@ partial def Code.summarise (c : Code) (fn : Nat) (entry : AState) : M Summary :=
   let rels := (← get).rels
   let entry := forget rels fn fn entry
   let entry := if ((← get).perFn.getD fn (0, 0)).2 ≥ widenEntriesAfter then widen entry else entry
-  if (← get).debugFn == some fn && (← get).debugEntries.size < 64 && !((← get).debugEntries.contains entry) then
-    modify fun m => { m with debugEntries := m.debugEntries.push entry }
+  -- The last 64 distinct entry states.
+  if (← get).debugFn == some fn && !((← get).debugEntries.contains entry) then
+    modify fun m => { m with debugEntries := (m.debugEntries.push entry).extract (m.debugEntries.size + 1 - 64) (m.debugEntries.size + 1) }
   if let some sm := (← get).summaries.get? (fn, entry) then return sm
   if (← get).active.contains (fn, entry) then throw (.recursion fn)
   modify fun m => { m with active := m.active.insert (fn, entry) }
@@ -991,9 +1002,11 @@ partial def Code.summarise (c : Code) (fn : Nat) (entry : AState) : M Summary :=
   -- Expand a node: its own cost, its successors, its own effects, and its result if it ends a path.
   let expand : Nat × AState → M (Nat × List (Nat × AState) × Effects × Option Res) := fun (pc, s) => do
     modify fun m => { m with nodes := m.nodes + 1 }
-    if (← get).debugPc == some pc && (← get).debugEntries.size < 40 && !((← get).debugEntries.contains s) then
-      modify fun m => { m with debugEntries := m.debugEntries.push s }
-    modify fun m => { m with perFn := m.perFn.insert fn (bumpNodes (m.perFn.getD fn (0, 0))) }
+    -- The last 40 distinct states seen here.
+    if (← get).debugPc == some pc && !((← get).debugEntries.contains s) then
+      modify fun m => { m with debugEntries := (m.debugEntries.push s).extract (m.debugEntries.size + 1 - 40) (m.debugEntries.size + 1) }
+    modify fun m => { m with perFn := m.perFn.insert fn (bumpNodes (m.perFn.getD fn (0, 0))),
+                             perPc := m.perPc.insert pc (m.perPc.getD pc 0 + 1) }
     if (← get).nodes > (← get).budget then throw .budget
     match c.step pc s with
     | .next succs eff => pure (1, succs.map (fun (p, st) => (p, forget rels fn p st)), eff, none)
@@ -1036,7 +1049,12 @@ partial def Code.summarise (c : Code) (fn : Nat) (entry : AState) : M Summary :=
       let after := [0, 1, 2, 3, 4, 5].foldl (fun a r => a.setReg r .unknown) after
       let charge := syscallCharge name st
       let eff := eff.join { syscalls := [name], unbounded := if charge.isSome then [] else [s!"{name} (pc {pc})"] }
-      pure (1 + charge.getD 0, [(ret, forget rels fn ret after)], eff, none)
+      -- `abort` and `sol_panic_` always fail (`Svm/Spec/Syscall/Util.lean`): the run ends there. Compiled code puts
+      -- the next function right after a call that never returns, so continuing would run into it.
+      if name == "abort" || name == "sol_panic_" then
+        pure (1 + charge.getD 0, [], eff, some { cost := 0, ok := none, err := none, global := {} })
+      else
+        pure (1 + charge.getD 0, [(ret, forget rels fn ret after)], eff, none)
     | .exit r0 =>
       let out : Out := { r0, eff := {} }
       pure (1, [], {}, some (if r0 == .known 0 then { cost := 0, ok := some out, err := none, global := {} }
@@ -1119,10 +1137,10 @@ def programEntry : AState :=
     visited and entry states summarised. -/
 def Code.bound (c : Code) (trace := false) (debugFn : Option Nat := none) (budget : Nat := nodeBudget)
     (debugPc : Option Nat := none) :
-    Except Failure Summary × Nat × List (Nat × Nat × Nat) × Array Nat × Array AState :=
+    Except Failure Summary × Nat × List (Nat × Nat × Nat) × Array Nat × Array AState × List (Nat × Nat) :=
   let (r, m) := (c.summarise c.entry programEntry).run.run
     { rels := c.allRelevance, wantTrace := trace, debugFn, budget, debugPc }
-  (r, m.nodes, m.perFn.toList.map (fun (f, n, k) => (f, n, k)), m.trace, m.debugEntries)
+  (r, m.nodes, m.perFn.toList.map (fun (f, n, k) => (f, n, k)), m.trace, m.debugEntries, m.perPc.toList)
 
 /-- Functions whose summaries let pointer arguments escape or store pointers (for diagnosis). -/
 def Code.escapeReport (c : Code) : List (Nat × List Nat × List Nat × List (Nat × Int × Val)) :=
