@@ -19,10 +19,14 @@ callee's worst case for the callee's entry state, and the worst case of a functi
 to an `exit`. A loop with a known counter or a bounded limit is a path of at most its trip count. A loop whose state
 repeats, or which runs past `iterationCap` on one path, is reported rather than guessed.
 
-Soundness of the abstract state: unknown is always a sound description. A function's 8-byte stack slots are tracked
-while its frame's address has not escaped. A callee's writes through the pointers it was given are part of its
-summary (which argument, which offsets), so the caller forgets exactly those slots; a pointer a callee stores, or mixes
-into unknown arithmetic, or hands to an unmodelled syscall, escapes, and the caller then forgets its whole frame.
+Soundness of the abstract state: unknown is always a sound description. Memory is tracked per region: the function's
+own frame, and each caller region it can reach (named once, however many pointers lead there, so no region has two
+copies). A pointer is a region plus an offset, or a region at an offset not known (array indexing); a store at an
+unknown offset forgets the region's contents. Address arithmetic is assumed to stay in the region it starts in. A
+callee's summary says what it writes in each region it was given (where, definite values, pointers stored), so the
+caller forgets or learns exactly that. A pointer stored where it is not tracked, mixed into other arithmetic, or handed
+to an unmodelled syscall makes its region escape: nothing is learnt there again, and any store through an unknown
+pointer, here or in a callee, may have written it.
 -/
 
 namespace CuBound
@@ -42,6 +46,9 @@ inductive Val where
   | frame (off : Int)
   /-- The pointer argument register `i` held at entry, plus `off`. -/
   | arg (i : Nat) (off : Int)
+  /-- A pointer somewhere in a memory region, at an offset not known: the frame (`none`) or argument region `i`
+      (`some i`). Address arithmetic is assumed to stay in the region it starts in. -/
+  | within (r : Option Nat)
   /-- Anything. -/
   | unknown
   deriving BEq, Hashable, Repr, Inhabited
@@ -60,10 +67,46 @@ def ofBounds (lo hi : UInt64) : Val :=
   if lo == hi then .known lo else if lo == 0 && hi == maxU64 then .unknown else .range lo hi
 
 def isPtr : Val → Bool
-  | .frame _ | .arg _ _ => true
+  | .frame _ | .arg _ _ | .within _ => true
   | _ => false
 
+/-- A pointer's memory region (the frame: `none`; argument region `i`: `some i`) and its offset there, if known. -/
+def region : Val → Option (Option Nat × Option Int)
+  | .frame o => some (none, some o)
+  | .arg i o => some (some i, some o)
+  | .within r => some (r, none)
+  | _ => none
+
+/-- A pointer somewhere in the same region as `v` (anything else is unchanged). -/
+def blur (v : Val) : Val :=
+  match v.region with
+  | some (r, _) => .within r
+  | none => v
+
+/-- A pointer moved by `d` bytes (anything else is unchanged). -/
+def shift (v : Val) (d : Int) : Val :=
+  match v with
+  | .frame o => .frame (o + d)
+  | .arg i o => .arg i (o + d)
+  | v => v
+
+/-- A pointer moved by an amount not known: somewhere in its region. -/
+def shiftAny (v : Val) : Val := v.blur
+
 end Val
+
+/-- A location holding a value: a register, or an 8-byte stack slot (offset from the entry frame pointer). -/
+inductive Loc where
+  | reg (n : Nat)
+  | slot (o : Int)
+  deriving BEq, Hashable, Repr, Inhabited
+
+/-- An order on locations, to keep equality classes in one canonical form. -/
+def Loc.lt : Loc → Loc → Bool
+  | .reg a, .reg b => a < b
+  | .reg _, .slot _ => true
+  | .slot _, .reg _ => false
+  | .slot a, .slot b => a < b
 
 /-- The abstract machine: registers, known 8-byte frame slots (sorted by offset from the entry frame pointer), and
     whether the frame's address has escaped. -/
@@ -77,13 +120,39 @@ structure AState where
   /-- Known equalities between registers from comparisons taken: (a, b, a = b?) with a < b, dropped when either is
       written. Compilers often test the same pair twice; this decides the second test. -/
   facts : List (Nat × Nat × Bool) := []
+  /-- Copies: classes of locations known to hold the same value now (each class at least two, sorted). A check that
+      narrows one location narrows its whole class. A write to a location takes it out of its class. -/
+  eqs : List (List Loc) := []
+  /-- The frame may hold untracked pointers into itself (a callee stored one there). Then a store through an unknown
+      pointer may write the frame, so it forgets the frame's slots. -/
+  selfPtrs : Bool := false
+  /-- Argument regions whose address escaped (it is stored where it is not tracked): code may write them through
+      pointers not known, so nothing is learnt there any more. The frame's counterpart is `escaped`. -/
+  lost : List Nat := []
   deriving BEq, Hashable, Repr, Inhabited
 
 namespace AState
 
 def reg (s : AState) (r : Nat) : Val := s.regs.getD r .unknown
 
+/-- Take `l` out of its class (it is being overwritten). -/
+def dropLoc (s : AState) (l : Loc) : AState :=
+  { s with eqs := (s.eqs.map (·.erase l)).filter (·.length ≥ 2) }
+
+/-- The locations known to hold the same value as `l` (itself included). -/
+def classOf (s : AState) (l : Loc) : List Loc := (s.eqs.find? (·.contains l)).getD [l]
+
+/-- Record that `dst` now holds the same value as `src` (`dst` already taken out of its class). -/
+def link (s : AState) (dst src : Loc) : AState :=
+  if dst == src then s else
+  let sortL (xs : List Loc) : List Loc := xs.mergeSort fun a b => Loc.lt a b || a == b
+  let (withSrc, others) := s.eqs.partition (·.contains src)
+  let cls := sortL (dst :: (withSrc.headD [src]))
+  let all := (cls :: others).mergeSort fun a b => Loc.lt a.head! b.head! || a.head! == b.head!
+  { s with eqs := all }
+
 def setReg (s : AState) (r : Nat) (v : Val) : AState :=
+  let s := s.dropLoc (.reg r)
   { s with regs := s.regs.set! r v, facts := s.facts.filter fun (a, b, _) => a != r && b != r }
 
 /-- What is known about `a = b`, from an earlier comparison. -/
@@ -98,11 +167,15 @@ def addFact (s : AState) (a b : Nat) (eq : Bool) : AState :=
   { s with facts := (x, y, eq) :: s.facts.filter fun (p, q, _) => !(p == x && q == y) }
 
 /-- Forget the frame's slots and mark it escaped. -/
-def escape (s : AState) : AState := { s with slots := [], escaped := true }
+def escape (s : AState) : AState :=
+  { s with slots := [], escaped := true,
+           eqs := (s.eqs.map (·.filter fun | .reg _ => true | .slot _ => false)).filter (·.length ≥ 2) }
 
 /-- Track `v` in the 8-byte slot at `off`, keeping slots sorted (one state, one representation). -/
 def putSlot (s : AState) (off : Int) (v : Val) : AState :=
-  let (lo, hi) := s.slots.partition (·.1 < off)
+  -- An unknown value is no knowledge: no entry (one state, one representation).
+  if v == .unknown then { s with slots := s.slots.filter (·.1 != off) } else
+  let (lo, hi) := (s.slots.filter (·.1 != off)).partition (·.1 < off)
   { s with slots := lo ++ (off, v) :: hi }
 
 /-- Forget what is known behind argument pointer `i` in `[off, off + n)`. -/
@@ -112,15 +185,41 @@ def clobberArg (s : AState) (i : Nat) (off : Int) (n : Nat) : AState :=
 /-- Forget everything known behind argument pointer `i` (it escaped: other code may write there). -/
 def forgetArg (s : AState) (i : Nat) : AState := { s with argMem := s.argMem.filter fun ((j, _), _) => j != i }
 
+/-- Argument region `i` escaped: forget it, for good. -/
+def loseArg (s : AState) (i : Nat) : AState :=
+  let s := s.forgetArg i
+  if s.lost.contains i then s else { s with lost := (i :: s.lost).mergeSort (· ≤ ·) }
+
 /-- Record `v` at `(i, off)` behind an argument pointer, keeping entries sorted. -/
 def putArg (s : AState) (i : Nat) (off : Int) (v : Val) : AState :=
   let s := s.clobberArg i off 8
+  -- An unknown value is no knowledge: no entry (one state, one representation). Nothing is learnt in a lost region.
+  if v == .unknown || s.lost.contains i then s else
   let (lo, hi) := s.argMem.partition fun ((j, o), _) => j < i || (j == i && o < off)
   { s with argMem := lo ++ ((i, off), v) :: hi }
 
 /-- Forget the slots overlapping `[off, off + n)`. -/
 def clobber (s : AState) (off : Int) (n : Nat) : AState :=
-  { s with slots := s.slots.filter fun (o, _) => o + 8 ≤ off ∨ off + n ≤ o }
+  let keep (o : Int) : Bool := o + 8 ≤ off ∨ off + n ≤ o
+  { s with slots := s.slots.filter (fun (o, _) => keep o),
+           eqs := (s.eqs.map (·.filter fun | .slot o => keep o | .reg _ => true)).filter (·.length ≥ 2) }
+
+/-- Forget every slot (a write at an offset not known), without giving up tracking the frame. -/
+def clobberAll (s : AState) : AState :=
+  { s with slots := [], eqs := (s.eqs.map (·.filter fun | .reg _ => true | .slot _ => false)).filter (·.length ≥ 2) }
+
+/-- The pointers stored in a region's known memory. -/
+def storedPtrs (s : AState) : Option Nat → List Val
+  | none => if s.escaped then [] else (s.slots.map (·.2)).filter (·.isPtr)
+  | some i => (s.argMem.filterMap fun ((j, _), v) => if j == i && v.isPtr then some v else none)
+
+/-- Narrow the value of `l` and of every location holding the same value (a check on one copy holds for all). -/
+def narrow (s : AState) (l : Loc) (v : Val) : AState :=
+  (s.classOf l).foldl (fun st loc =>
+    match loc with
+    | .reg r => { st with regs := st.regs.set! r v }
+    | .slot o => if st.slots.any (·.1 == o) then { st with slots := st.slots.map fun (p, w) => if p == o then (p, v) else (p, w) }
+                 else if st.escaped then st else st.putSlot o v) s
 
 end AState
 
@@ -130,11 +229,57 @@ structure Effects where
   syscalls : List String := []
   writes : List (Nat × Int × Nat) := []
   escapes : List Nat := []
+  /-- Pointers into argument regions stored behind argument pointers, on some path: (target argument, offset,
+      the pointer stored). -/
+  ptrStores : List (Nat × Int × Val) := []
+  /-- 8-byte values written behind argument pointers on every path, last write kept: ((argument, offset), value). -/
+  mustVals : List ((Nat × Int) × Val) := []
+  /-- Argument regions written at offsets not known: everything known there is gone. -/
+  clobbers : List Nat := []
+  /-- Where escapes happened (diagnosis only). -/
+  escapePcs : List Nat := []
+  /-- Syscalls reached whose charge has no bound from this program alone: a CPI (the callee's cost), or an argument
+      without a usable bound. -/
+  unbounded : List String := []
   deriving BEq, Inhabited
 
+/-- Effects of one part of a run plus another, with no order between their writes (unions; no definite values). -/
 def Effects.join (a b : Effects) : Effects :=
   { syscalls := (a.syscalls ++ b.syscalls).eraseDups, writes := (a.writes ++ b.writes).eraseDups,
-    escapes := (a.escapes ++ b.escapes).eraseDups }
+    escapes := (a.escapes ++ b.escapes).eraseDups, ptrStores := (a.ptrStores ++ b.ptrStores).eraseDups,
+    clobbers := (a.clobbers ++ b.clobbers).eraseDups,
+    escapePcs := (a.escapePcs ++ b.escapePcs).eraseDups.take 8,
+    unbounded := (a.unbounded ++ b.unbounded).eraseDups,
+    mustVals := (a.mustVals ++ b.mustVals).filter fun (k, _) =>
+      !((a.mustVals.any (·.1 == k)) && (b.mustVals.any (·.1 == k))) }
+
+/-- A range containing both values (unknown for pointers). -/
+def joinRange (a b : Val) : Val :=
+  if a == b then a else
+  match a.bounds, b.bounds with
+  | some (l1, h1), some (l2, h2) => Val.ofBounds (min l1 l2) (max h1 h2)
+  | _, _ => .unknown
+
+/-- `a` then `b`: `b`'s definite values override `a`'s, and a write of `b` without a definite value ends `a`'s. -/
+def Effects.seq (a b : Effects) : Effects :=
+  let overwritten (k : Nat × Int) : Bool :=
+    b.mustVals.any (·.1 == k) || b.clobbers.contains k.1 ||
+      b.writes.any fun (i, o, n) => i == k.1 && o < k.2 + 8 && k.2 < o + n
+  { syscalls := (a.syscalls ++ b.syscalls).eraseDups, writes := (a.writes ++ b.writes).eraseDups,
+    escapes := (a.escapes ++ b.escapes).eraseDups, ptrStores := (a.ptrStores ++ b.ptrStores).eraseDups,
+    clobbers := (a.clobbers ++ b.clobbers).eraseDups,
+    escapePcs := (a.escapePcs ++ b.escapePcs).eraseDups.take 8,
+    unbounded := (a.unbounded ++ b.unbounded).eraseDups,
+    mustVals := b.mustVals ++ a.mustVals.filter fun (k, _) => !overwritten k }
+
+/-- `a` or `b` (alternative paths): definite values only where both write, joined. -/
+def Effects.alt (a b : Effects) : Effects :=
+  { syscalls := (a.syscalls ++ b.syscalls).eraseDups, writes := (a.writes ++ b.writes).eraseDups,
+    escapes := (a.escapes ++ b.escapes).eraseDups, ptrStores := (a.ptrStores ++ b.ptrStores).eraseDups,
+    clobbers := (a.clobbers ++ b.clobbers).eraseDups,
+    escapePcs := (a.escapePcs ++ b.escapePcs).eraseDups.take 8,
+    unbounded := (a.unbounded ++ b.unbounded).eraseDups,
+    mustVals := a.mustVals.filterMap fun (k, v) => (b.mustVals.lookup k).map fun w => (k, joinRange v w) }
 
 /-- The value of an operand: a register, or a sign-extended immediate. -/
 def operand (s : AState) : Operand → Val
@@ -176,10 +321,30 @@ def alu (v : SbpfVersion) (w : Width) (op : AluOp) (isImm : Bool) (d s : Val) : 
   | .w64, .mov, _, x => (some x, none)
   | .w64, .add, .frame o, .known b => (some (.frame (o + b.toInt64.toInt)), none)
   | .w64, .add, .arg i o, .known b => (some (.arg i (o + b.toInt64.toInt)), none)
+  -- Addition commutes: a known offset plus a pointer is the pointer moved by the offset.
+  | .w64, .add, .known b, .frame o => (some (.frame (o + b.toInt64.toInt)), none)
+  | .w64, .add, .known b, .arg i o => (some (.arg i (o + b.toInt64.toInt)), none)
   | .w64, .sub, .frame o, .known b =>
     if swapped then (some .unknown, some d) else (some (.frame (o - b.toInt64.toInt)), none)
   | .w64, .sub, .arg i o, .known b =>
     if swapped then (some .unknown, some d) else (some (.arg i (o - b.toInt64.toInt)), none)
+  -- A pointer moved by an amount not known stays in its region, at an offset not known.
+  | .w64, .add, p, x =>
+    if p.isPtr && !x.isPtr then (some p.shiftAny, none)
+    else if x.isPtr && !p.isPtr then (some x.shiftAny, none)
+    else if p.isPtr then (some .unknown, some p) else
+    match d.bounds, s.bounds with
+    | some a, some b => (some (rangeAlu op a b), none)
+    | _, _ => (some .unknown, none)
+  | .w64, .sub, p, x =>
+    if swapped then (if p.isPtr then (some .unknown, some p) else if x.isPtr then (some .unknown, some x) else (some .unknown, none))
+    else if p.isPtr && !x.isPtr then (some p.shiftAny, none)
+    -- The distance between two pointers is a number; neither pointer is lost.
+    else if p.isPtr && x.isPtr then (some .unknown, none)
+    else if x.isPtr then (some .unknown, some x) else
+    match d.bounds, s.bounds with
+    | some a, some b => (some (rangeAlu op a b), none)
+    | _, _ => (some .unknown, none)
   | _, _, p, _ =>
     if p.isPtr then (some .unknown, some p) else
     if s.isPtr then (some .unknown, some s) else
@@ -219,6 +384,12 @@ def refine (w : Width) (c : Cond) (d s : Val) : Option (Option Val × Option Val
     some (if c == .eq then (eqSide, neSide) else (neSide, eqSide))
   | _ => none
 
+/-- The same comparison with its operands swapped (`a < b` is `b > a`). -/
+def swapCond : Cond → Cond
+  | .gt => .lt | .ge => .le | .lt => .gt | .le => .ge
+  | .sgt => .slt | .sge => .sle | .slt => .sgt | .sle => .sge
+  | c => c
+
 /-- What a modelled syscall writes: (pointer register, size in bytes as a constant or as the upper bound of a
     register). `none`: not modelled, so pointers handed to it escape. -/
 def syscallWrites : String → Option (List (Nat × (Nat ⊕ Nat)))
@@ -230,6 +401,51 @@ def syscallWrites : String → Option (List (Nat × (Nat ⊕ Nat)))
   | "sol_get_rent_sysvar" => some [(1, .inl 24)]
   | "sol_log_" | "sol_log_64_" | "sol_log_compute_units_" | "sol_log_pubkey" | "sol_log_data"
   | "sol_invoke_signed_c" | "sol_invoke_signed_rust" | "sol_set_return_data" | "abort" | "sol_panic_" => some []
+  | _ => none
+
+/-- The upper bounds of the 8-byte values at `ptr + off` for each `off`, read from what the state knows about that
+    memory (its own frame slots, or the caller's values behind an argument pointer). -/
+def memHi (s : AState) (ptr : Val) (offs : List Int) : Option (List Nat) :=
+  offs.mapM fun off =>
+    let v := match ptr with
+      | .frame o => if s.escaped then none else s.slots.lookup (o + off)
+      | .arg i o => s.argMem.lookup (i, o + off)
+      | _ => none
+    v.bind fun v => v.bounds.map (·.2.toNat)
+
+/-- The most a syscall charges beyond its `call` instruction, from the abstract arguments at the call; `none` when it
+    depends on something without a usable bound (always, for a CPI: the callee's own cost). Charges are the model's
+    (`Svm/Spec/Syscall`): memory operations max(10, n / 250), hashes 85 plus max(10, len / 2) per slice, typed sysvar
+    getters 100 plus their size, `sol_try_find_program_address` 1,500 per bump tried, up to 256. -/
+def syscallCharge (name : String) (s : AState) : Option Nat :=
+  let hi (r : Nat) : Option Nat := (s.reg r).bounds.map (·.2.toNat)
+  let slices (k : Nat) : Option (List Nat) := do
+    -- `k` (pointer, length) pairs at the pointer in r1; their lengths.
+    memHi s (s.reg 1) ((List.range k).map fun j => ((16 * j + 8 : Nat) : Int))
+  match name with
+  | "sol_memcpy_" | "sol_memmove_" | "sol_memset_" | "sol_memcmp_" => (hi 3).map fun n => max 10 (n / 250)
+  | "sol_sha256" | "sol_keccak256" | "sol_sha512" => do
+    let k ← hi 2
+    if k > 512 then none else
+    let lens ← slices k
+    some (85 + (lens.map fun n => max 10 (n / 2)).sum)
+  | "sol_log_" => (hi 2).map (max 100)
+  | "sol_log_64_" | "sol_log_compute_units_" | "sol_log_pubkey" | "sol_get_stack_height" => some 100
+  | "sol_log_data" => do
+    let k ← hi 2
+    if k > 512 then none else
+    let lens ← slices k
+    some (100 + 100 * k + lens.sum)
+  | "sol_get_clock_sysvar" | "sol_get_epoch_schedule_sysvar" => some 140
+  | "sol_get_rent_sysvar" => some 124
+  | "sol_get_last_restart_slot" => some 108
+  | "sol_set_return_data" => (hi 2).map fun n => 100 + n / 250
+  | "sol_get_return_data" => (hi 2).map fun n => 100 + (n + 32) / 250
+  | "sol_create_program_address" => some 1500
+  | "sol_try_find_program_address" => some (256 * 1500)
+  | "sol_secp256k1_recover" => some 25000
+  | "abort" => some 0
+  | "sol_panic_" => hi 2
   | _ => none
 
 /-- What happens after one instruction, abstractly. -/
@@ -252,8 +468,8 @@ def storeEffect (s : AState) (ptr : Val) (off : Int) (sz : MemSz) (value : Val) 
   -- Storing a pointer anywhere but our own tracked slots lets it escape.
   let leak (s : AState) (e : Effects) : AState × Effects :=
     match value with
-    | .frame _ => (s.escape, e)
-    | .arg i _ => (s.forgetArg i, { e with escapes := (i :: e.escapes).eraseDups })
+    | .frame _ | .within none => (s.escape, e)
+    | .arg i _ | .within (some i) => (s.loseArg i, { e with escapes := (i :: e.escapes).eraseDups })
     | _ => (s, e)
   match ptr with
   | .frame o =>
@@ -265,9 +481,23 @@ def storeEffect (s : AState) (ptr : Val) (off : Int) (sz : MemSz) (value : Val) 
   | .arg i o =>
     let at_ := o + off
     let s1 := if sz == .q then s.putArg i at_ value else s.clobberArg i at_ sz.bytes
-    leak s1 { writes := [(i, at_, sz.bytes)] }
+    match value, sz with
+    | .arg k o', .q => (s1, { writes := [(i, at_, 8)], ptrStores := [(i, at_, .arg k o')] })
+    | .within (some k), .q => (s1, { writes := [(i, at_, 8)], ptrStores := [(i, at_, .within (some k))] })
+    | v, .q => if v.isPtr then leak s1 { writes := [(i, at_, 8)] }
+               else (s1, { writes := [(i, at_, 8)], mustVals := if s.lost.contains i then [] else [((i, at_), v)] })
+    | _, _ => leak s1 { writes := [(i, at_, sz.bytes)] }
+  -- Somewhere in the frame: every slot may have changed. A pointer into the frame stored there is not tracked.
+  | .within none =>
+    let s1 := s.clobberAll
+    match value with
+    | .frame _ | .within none => ({ s1 with selfPtrs := true }, {})
+    | _ => leak s1 {}
+  -- Somewhere behind an argument pointer: everything known there may have changed.
+  | .within (some i) => leak (s.forgetArg i) { clobbers := [i] }
   | .known _ | .range _ _ => leak s {}
-  | .unknown => leak (if s.escaped then s.escape else s) {}
+  -- Anywhere: the frame if its address is stored somewhere, and any lost argument region.
+  | .unknown => leak (if s.escaped || s.selfPtrs then s.escape else s) { clobbers := s.lost }
 
 /-- One abstract step at `pc`. -/
 def Code.step (c : Code) (pc : Nat) (s : AState) : Step :=
@@ -280,15 +510,20 @@ def Code.step (c : Code) (pc : Nat) (s : AState) : Step :=
       | (none, _) => .fault
       | (some v, lost) =>
         let (s', eff) : AState × Effects := match lost with
-          | some (.frame _) => (s.escape, {})
-          | some (.arg j _) => (s.forgetArg j, { escapes := [j] })
+          | some (.frame _) | some (.within none) => (s.escape, {})
+          | some (.arg j _) | some (.within (some j)) => (s.loseArg j, { escapes := [j], escapePcs := [pc] })
           | _ => (s, {})
-        .next [(pc + 1, s'.setReg d.val v)] eff
+        let s' := s'.setReg d.val v
+        -- A 64-bit move copies: the destination holds the same value as the source.
+        let s' := match w, op, src with
+          | .w64, .mov, .reg r => s'.link (.reg d.val) (.reg r.val)
+          | _, _, _ => s'
+        .next [(pc + 1, s')] eff
     | .neg w d =>
       match s.reg d.val with
       | .known a => .next [(pc + 1, s.setReg d.val (.known (negEval w a)))] {}
-      | .frame _ => .next [(pc + 1, s.escape.setReg d.val .unknown)] {}
-      | .arg j _ => .next [(pc + 1, s.setReg d.val .unknown)] { escapes := [j] }
+      | .frame _ | .within none => .next [(pc + 1, s.escape.setReg d.val .unknown)] {}
+      | .arg j _ | .within (some j) => .next [(pc + 1, s.loseArg j |>.setReg d.val .unknown)] { escapes := [j] }
       | _ => .next [(pc + 1, s.setReg d.val .unknown)] {}
     | .pqr w op d src =>
       match s.reg d.val, operand s src with
@@ -320,10 +555,41 @@ def Code.step (c : Code) (pc : Nat) (s : AState) : Step :=
         -- The one input assumption: the input region starts with the instruction's account count, which the
         -- runtime keeps at most `maxInstrAccounts` (`Svm/Spec/Runtime/Serialize.lean`).
         | .known a, .q => if a + sx16 off == inputRegionStart then Val.ofBounds 0 (UInt64.ofNat c.maxAccounts) else .unknown
+        -- Somewhere in a region: any value there, so a pointer if the region holds pointers (all into one region).
+        | .within r, .q =>
+          match ((s.storedPtrs r).filterMap (·.region.map (·.1))).eraseDups with
+          | [] => .unknown
+          | [r'] => .within r'
+          | _ => .unknown
         | _, _ => .unknown
-      .next [(pc + 1, s.setReg d.val v)] {}
+      -- Pointers into several regions, loaded from a place not known: they are no longer tracked.
+      let (s, eff) : AState × Effects := match s.reg src.val, sz with
+        | .within r, .q =>
+          let rs := ((s.storedPtrs r).filterMap (·.region.map (·.1))).eraseDups
+          if rs.length ≤ 1 then (s, {}) else
+          rs.foldl (fun (acc : AState × Effects) r' => match r' with
+            | none => (acc.1.escape, acc.2)
+            | some k => (acc.1.loseArg k, { acc.2 with escapes := (k :: acc.2.escapes).eraseDups, escapePcs := [pc] }))
+            (s, {})
+        | _, _ => (s, {})
+      let s' := s.setReg d.val v
+      -- A load of a tracked frame slot copies it.
+      let s' := match s.reg src.val, sz with
+        | .frame o, .q => if s.escaped then s' else s'.link (.reg d.val) (.slot (o + (sx16 off).toInt64.toInt))
+        | _, _ => s'
+      .next [(pc + 1, s')] eff
     | .store sz d off src =>
       let (s', eff) := storeEffect s (s.reg d.val) (sx16 off).toInt64.toInt sz (operand s src)
+      let eff := if eff.escapes.isEmpty then eff else { eff with escapePcs := [pc] }
+      -- The slot written is overwritten; a 64-bit store of a register into a frame slot copies it.
+      let s' := match s.reg d.val with
+        | .frame o =>
+          let at_ := o + (sx16 off).toInt64.toInt
+          let s'' := s'.dropLoc (.slot at_)
+          match sz, src with
+          | .q, .reg r => if s''.escaped then s'' else s''.link (.slot at_) (.reg r.val)
+          | _, _ => s''
+        | _ => s'
       .next [(pc + 1, s')] eff
     | .ja off => .next [(jumpTarget pc off, s)] {}
     | .jmp w cnd d src off =>
@@ -347,13 +613,24 @@ def Code.step (c : Code) (pc : Nat) (s : AState) : Step :=
           | .w64, .eq, .reg r => st.addFact d.val r.val eq
           | .w64, .ne, .reg r => st.addFact d.val r.val (!eq)
           | _, _, _ => st
-        match refine w cnd dv sv with
-        | some (t, f) =>
-          let opts : List (Nat × AState) :=
-            (match t with | some v => [(taken, note (s.setReg d.val v) true)] | none => []) ++
-            (match f with | some v => [(pc + 1, note (s.setReg d.val v) false)] | none => [])
-          .next opts {}
-        | none => .next [(taken, note s true), (pc + 1, note s false)] {}
+        -- Both operands are refined: the destination by the comparison, a source register by the swapped one (the
+        -- counter is as often in the source as in the destination).
+        let rd := refine w cnd dv sv
+        let rs : Option (Nat × Option Val × Option Val) := match src with
+          | .reg r => if r.val == d.val then none else (refine w (swapCond cnd) sv dv).map fun (t, f) => (r.val, t, f)
+          | .imm _ => none
+        -- The state on one side, or `none` when that side cannot happen.
+        let sideState (taken? : Bool) : Option AState := do
+          let st ← match rd with
+            | some (t, f) => (if taken? then t else f).map fun v => s.narrow (.reg d.val) v
+            | none => some s
+          match rs with
+          | some (r, t, f) => (if taken? then t else f).map fun v => st.narrow (.reg r) v
+          | none => some st
+        let opts : List (Nat × AState) :=
+          (match sideState true with | some st => [(taken, note st true)] | none => []) ++
+          (match sideState false with | some st => [(pc + 1, note st false)] | none => [])
+        .next opts {}
     | .call _ _ =>
       match c.flow pc with
       | .call target ret => .call target s ret
@@ -363,54 +640,196 @@ def Code.step (c : Code) (pc : Nat) (s : AState) : Step :=
     | .exit => .exit (s.reg 0)
 
 /-- How far past a pointer argument a callee is shown the caller's known values. -/
-def argWindow : Int := 256
+def argWindow : Int := 1024
 
-/-- A callee's entry state: argument registers `r1`-`r5` as passed, pointers among them as `arg i 0`, its own frame
-    pointer, and unknown elsewhere. -/
-def calleeEntry (s : AState) : AState :=
-  let arg (i : Nat) : Val := if (s.reg i).isPtr then .arg i 0 else s.reg i
-  -- What the caller knows behind each pointer argument, within `argWindow` bytes of it (never pointers into the
-  -- caller's frame: the callee sees those as unknown).
-  let known : List ((Nat × Int) × Val) := [1, 2, 3, 4, 5].flatMap fun j =>
-    match s.reg j with
-    | .frame fo =>
-      if s.escaped then [] else
-      s.slots.filterMap fun (o, v) =>
-        if fo ≤ o && o < fo + argWindow && !v.isPtr then some ((j, o - fo), v) else none
-    | .arg i ao =>
-      s.argMem.filterMap fun ((k, o), v) =>
-        if k == i && ao ≤ o && o < ao + argWindow && !v.isPtr then some ((j, o - ao), v) else none
-    | _ => []
-  { regs := #[.unknown, arg 1, arg 2, arg 3, arg 4, arg 5, .unknown, .unknown, .unknown, .unknown, .frame 0],
-    slots := [], escaped := false, argMem := known }
+/-- A callee's entry state, and what each of its argument regions is in the caller (`arg j 0` in the callee is the
+    caller's pointer bound to `j`).
 
-/-- Apply writes and escapes through the pointers in the caller's argument registers: the caller's new state, and
-    the part that is the caller's own effect (writes through its own argument pointers). -/
-def applyWrites (s : AState) (writes : List (Nat × Int × Nat)) (escapes : List Nat) : AState × Effects := Id.run do
+    Every caller region the callee can reach (the caller's frame, or one of the caller's argument regions) is one
+    callee region: named by the lowest argument register pointing into it, or, when it is reached only through a
+    pointer stored in memory, by a new index from 6 on. One name per region means the callee never holds two copies of
+    the same memory, and a pointer it loads from memory is still a pointer it can account writes through. What the
+    caller knows there is copied: every pointer, and other values within `argWindow` bytes past a pointer into it. -/
+def calleeEntry (s : AState) : AState × List (Nat × Val) := Id.run do
+  let mem (r : Option Nat) : List (Int × Val) :=
+    match r with
+    | none => if s.escaped then [] else s.slots
+    | some i => s.argMem.filterMap fun ((k, o), v) => if k == i then some (o, v) else none
+  -- The caller regions the callee can reach, in index order: (caller region, callee index).
+  let mut found : List (Option Nat × Nat) := []
+  for j in [1, 2, 3, 4, 5] do
+    if let some (r, _) := (s.reg j).region then
+      if !(found.any (·.1 == r)) then found := found ++ [(r, j)]
+  -- Regions reached through stored pointers, until no new one appears (there are finitely many).
+  let mut next := 6
+  let mut seen := 0
+  while seen < found.length do
+    let (r, _) := found[seen]!
+    for (_, v) in mem r do
+      if let some (r', _) := v.region then
+        if !(found.any (·.1 == r')) then
+          found := found ++ [(r', next)]
+          next := next + 1
+    seen := seen + 1
+  -- Every pointer the callee can see: registers, then pointers in reachable memory.
+  let visible : List Val :=
+    [1, 2, 3, 4, 5].map s.reg ++ found.flatMap (fun (r, _) => (mem r).map (·.2))
+  -- Per region, the caller offset of the callee's `arg j 0`: the first known offset of a pointer into it (none: every
+  -- pointer into it has an offset not known, and the callee knows nothing there).
+  let base (r : Option Nat) : Option Int :=
+    visible.findSome? fun v => match v.region with
+      | some (r', some o) => if r' == r then some o else none
+      | _ => none
+  let regions : List (Option Nat × Nat × Option Int) := found.map fun (r, j) => (r, j, base r)
+  let tr (v : Val) : Val :=
+    match v.region with
+    | some (r, o) => match regions.find? (·.1 == r) with
+      | some (_, j, some b) => match o with
+        | some o => .arg j (o - b)
+        | none => .within (some j)
+      | some (_, j, none) => .within (some j)
+      | none => .unknown
+    | none => v
+  -- Where the callee is pointed at, per region (caller offsets).
+  let anchors (r : Option Nat) : List Int :=
+    visible.filterMap fun v => match v.region with
+      | some (r', some o) => if r' == r then some o else none
+      | _ => none
+  let known : List ((Nat × Int) × Val) := regions.flatMap fun (r, j, b?) =>
+    match b? with
+    | none => []
+    | some b =>
+      let as := anchors r
+      (mem r).filterMap fun (o, v) =>
+        if v.isPtr || as.any (fun a => a ≤ o && o < a + argWindow) then some ((j, o - b), tr v) else none
+  let entry : AState :=
+    { regs := #[.unknown, tr (s.reg 1), tr (s.reg 2), tr (s.reg 3), tr (s.reg 4), tr (s.reg 5), .unknown, .unknown,
+                .unknown, .unknown, .frame 0],
+      slots := [], escaped := false, argMem := known.filter (·.2 != .unknown),
+      -- What has escaped in the caller is lost to the callee too.
+      lost := regions.filterMap fun (r, j, _) =>
+        if (match r with | none => s.escaped | some m => s.lost.contains m) then some j else none }
+  let binds := regions.map fun (r, j, b?) =>
+    (j, match r, b? with
+      | none, some b => Val.frame b
+      | some i, some b => Val.arg i b
+      | r, none => Val.within r)
+  return (entry, binds)
+
+/-- A pointer stored where it is no longer tracked: the memory it points to may be written through it. -/
+def AState.lose (s : AState) (v : Val) : AState × Effects :=
+  match v.region with
+  | some (none, _) => (s.escape, {})
+  | some (some m, _) => (s.loseArg m, { escapes := [m] })
+  | none => (s, {})
+
+/-- Forget everything known in the region `v` points into, at offsets not known. -/
+def AState.clobberRegion (s : AState) (v : Val) : AState × Effects :=
+  match v.region with
+  | some (none, _) => (s.clobberAll, {})
+  | some (some i, _) => (s.forgetArg i, { clobbers := [i] })
+  | none => (s, {})
+
+/-- Apply writes and escapes reported in terms of argument regions `j`, each bound by `bind` to a pointer of the
+    caller: the caller's new state, and the part that is the caller's own effect (writes through its own argument
+    pointers). A region bound to a pointer at an offset not known is written somewhere in it. -/
+def applyWrites (s : AState) (bind : Nat → Val) (writes : List (Nat × Int × Nat)) (escapes : List Nat)
+    (ptrStores : List (Nat × Int × Val) := []) (mustVals : List ((Nat × Int) × Val) := [])
+    (clobbers : List Nat := []) : AState × Effects := Id.run do
   let mut st := s
   let mut eff : Effects := {}
   for (j, o, n) in writes do
-    match s.reg j with
+    match bind j with
     | .frame fo => st := st.clobber (fo + o) n
     | .arg i ao =>
       st := st.clobberArg i (ao + o) n
       eff := eff.join { writes := [(i, ao + o, n)] }
-    | _ => pure ()
+    | target => let (s', e) := st.clobberRegion target; st := s'; eff := eff.join e
+  for j in clobbers do
+    let (s', e) := st.clobberRegion (bind j); st := s'; eff := eff.join e
   for j in escapes do
-    match s.reg j with
-    | .frame _ => st := st.escape
-    | .arg i _ =>
-      st := st.forgetArg i
-      eff := eff.join { escapes := [i] }
-    | _ => pure ()
+    let (s', e) := st.lose (bind j); st := s'; eff := eff.join e
+  -- Pointers the callee may have stored (on some path): the place holds the old value or a pointer into the stored
+  -- pointer's region. Both are covered by a pointer somewhere in that region, which is what is kept (when the old value
+  -- pointed elsewhere, that pointer is no longer tracked).
+  for (j, o, v) in ptrStores do
+    let stored : Val := match v with
+      | .arg k _ | .within (some k) => (bind k).blur
+      | _ => .unknown
+    let keep (old : Option Val) (st : AState) : AState × Effects :=
+      match old with
+      | some w => if w.isPtr && w.blur != stored then st.lose w else (st, {})
+      | none => (st, {})
+    match bind j with
+    | .frame fo =>
+      if st.escaped then
+        let (s', e) := st.lose stored; st := s'; eff := eff.join e
+      else
+        let (s', e) := keep (st.slots.lookup (fo + o)) st
+        st := (s'.dropLoc (.slot (fo + o))).putSlot (fo + o) stored
+        eff := eff.join e
+    | .arg i ao =>
+      let (s', e) := keep (st.argMem.lookup (i, ao + o)) st
+      st := s'.putArg i (ao + o) stored
+      eff := eff.join e
+      match v with
+      | .arg k off => match bind k with
+        | .arg m mo => eff := eff.join { ptrStores := [(i, ao + o, .arg m (mo + off))] }
+        | .within (some m) => eff := eff.join { ptrStores := [(i, ao + o, .within (some m))] }
+        | w => let (s', e) := st.lose w; st := s'; eff := eff.join e
+      | .within (some k) => match bind k with
+        | .arg m _ | .within (some m) => eff := eff.join { ptrStores := [(i, ao + o, .within (some m))] }
+        | w => let (s', e) := st.lose w; st := s'; eff := eff.join e
+      | _ => pure ()
+    | .within none =>
+      st := st.clobberAll
+      match stored.region with
+      | some (none, _) => st := { st with selfPtrs := true }
+      | _ => let (s', e) := st.lose stored; st := s'; eff := eff.join e
+    | target =>
+      let (s1, e1) := st.clobberRegion target
+      let (s2, e2) := s1.lose stored
+      st := s2
+      eff := (eff.join e1).join e2
+  -- Values the callee wrote on every path, last: now known in our frame, or passed on to our caller.
+  for ((j, o), v) in mustVals do
+    match bind j with
+    | .frame fo => if !st.escaped then st := (st.dropLoc (.slot (fo + o))).putSlot (fo + o) v
+    | .arg i ao =>
+      st := st.putArg i (ao + o) v
+      if !st.lost.contains i then
+        eff := { eff with mustVals := ((i, ao + o), v) :: eff.mustVals.filter (·.1 != (i, ao + o)) }
+    | target => let (s', e) := st.clobberRegion target; st := s'; eff := eff.join e
   return (st, eff)
 
-/-- A function's worst case from one entry state. -/
-structure Summary where
-  cu : Nat
+/-- How the runs of a function that return with one kind of outcome end: the value they return (joined) and their
+    effects on memory behind argument pointers (joined over those runs). -/
+structure Out where
   r0 : Val
   eff : Effects
   deriving Inhabited
+
+/-- Either outcome, or both. -/
+def Out.alt? : Option Out → Option Out → Option Out
+  | none, b => b
+  | a, none => a
+  | some a, some b => some { r0 := joinRange a.r0 b.r0, eff := a.eff.alt b.eff }
+
+/-- A function's worst case from one entry state: the most compute any run spends, how its successful runs end
+    (`r0 = 0`), how its other returning runs end, and what any run (faulting ones included) reaches: syscalls and
+    charges without a bound. Callers check the returned code, so keeping success apart keeps what a function always
+    writes when it succeeds. -/
+structure Summary where
+  cu : Nat
+  ok : Option Out
+  err : Option Out
+  global : Effects
+  deriving Inhabited
+
+/-- Everything a summary says, merged (for reporting). -/
+def Summary.eff (s : Summary) : Effects :=
+  let b := match Out.alt? s.ok s.err with | some o => o.eff | none => {}
+  { b with syscalls := (b.syscalls ++ s.global.syscalls).eraseDups, unbounded := s.global.unbounded }
 
 /-- Why a worst case is not known. -/
 inductive Failure where
@@ -425,8 +844,14 @@ structure Memo where
   summaries : Std.HashMap (Nat × AState) Summary := {}
   active : Std.HashSet (Nat × AState) := {}
   nodes : Nat := 0
+  /-- The most nodes to visit before giving up. -/
+  budget : Nat := 20_000_000
   /-- Nodes visited per function, and distinct entry states summarised per function (for reporting). -/
   perFn : Std.HashMap Nat (Nat × Nat) := {}
+  /-- Entry states seen for one function (debugging). -/
+  debugFn : Option Nat := none
+  debugPc : Option Nat := none
+  debugEntries : Array AState := #[]
   /-- The worst path of the entry function, as program counters (when asked for). -/
   trace : Array Nat := #[]
   wantTrace : Bool := false
@@ -441,10 +866,27 @@ def iterationCap : Nat := 65_536
 
 def joinVal (a b : Val) : Val := if a == b then a else .unknown
 
-/-- A node's result: worst remaining cost, returned value (joined), effects (joined). -/
-abbrev Res := Nat × Val × Effects
+/-- A node's result: worst remaining cost, how the runs through it end (successful, other), and what they reach. -/
+structure Res where
+  cost : Nat
+  ok : Option Out
+  err : Option Out
+  global : Effects
+  deriving Inhabited
 
-def Res.join (a b : Res) : Res := (max a.1 b.1, joinVal a.2.1 b.2.1, a.2.2.join b.2.2)
+/-- Alternative paths. -/
+def Res.join (a b : Res) : Res :=
+  { cost := max a.cost b.cost, ok := Out.alt? a.ok b.ok, err := Out.alt? a.err b.err, global := a.global.join b.global }
+
+/-- The part of a node's own effects that follows the outcome (memory), and the part that is global (reach). -/
+def Effects.split (e : Effects) : Effects × Effects :=
+  ({ e with syscalls := [], unbounded := [] }, { syscalls := e.syscalls, unbounded := e.unbounded })
+
+/-- A node with its own cost and effects, then `r`. -/
+def Res.after (own : Nat) (eff : Effects) (r : Res) : Res :=
+  let (mem, reach) := eff.split
+  { cost := own + r.cost, ok := r.ok.map fun o => { o with eff := mem.seq o.eff },
+    err := r.err.map fun o => { o with eff := mem.seq o.eff }, global := reach.join r.global }
 
 abbrev M := ExceptT Failure (StateM Memo)
 
@@ -469,23 +911,67 @@ def forget (rels : Std.HashMap Nat (Std.HashMap Nat Rel × Bool)) (fn pc : Nat) 
     let r := table.getD pc Rel.all
     let regs := (List.range 11).toArray.map fun i =>
       let v := s.reg i
-      if i == 10 || v.isPtr || r.hasReg i then v else .unknown
+      -- Pointers are kept while live (a store through a forgotten pointer could not be tracked); a dead register's
+      -- value is never used. Other values are kept while they can influence a decision.
+      if i == 10 then v else if v.isPtr then (if r.isLive i then v else .unknown) else if r.hasReg i then v else .unknown
     let slots := if allSlots then s.slots else s.slots.filter fun (o, v) => v.isPtr || r.hasSlot o
-    { s with regs, slots }
+    let keepLoc : Loc → Bool
+      | .reg i => i == 10 || r.hasReg i || ((s.reg i).isPtr && r.isLive i)
+      | .slot o => allSlots || r.hasSlot o || slots.any (·.1 == o)
+    let eqs := (s.eqs.map (·.filter keepLoc)).filter (·.length ≥ 2)
+    { s with regs, slots, eqs }
 
-/-- Widening: ranges become unknown (known values, pointers and the frame are kept). Applied where states pile up, so
+/-- Widening: wide ranges become unknown (known values, small ranges, pointers and the frame are kept). Applied where states pile up, so
     values that vary without bound (a read position advanced by data) stop multiplying states. Sound: unknown contains
     every range. -/
 def widen (s : AState) : AState :=
-  let w (v : Val) : Val := match v with | .range _ _ => .unknown | v => v
-  { s with regs := s.regs.map w, slots := s.slots.map (fun (o, v) => (o, w v)),
-           argMem := s.argMem.map fun (k, v) => (k, w v) }
+  -- Only wide ranges: a value a check has narrowed to a small range cannot keep growing, and is often what a later
+  -- loop bound needs (a count checked to be at most 32).
+  let w (v : Val) : Val := match v with
+    | .range lo hi => if (hi - lo).toNat ≥ 4096 then .unknown else v
+    | v => v
+  { s with regs := s.regs.map w, slots := (s.slots.map (fun (o, v) => (o, w v))).filter (·.2 != .unknown),
+           argMem := (s.argMem.map fun (k, v) => (k, w v)).filter (·.2 != .unknown) }
 
-/-- States one program counter may take, in one function summary, before its new states are widened. -/
+/-- Widening of the caller's memory: every value known behind argument pointers is forgotten, except pointers (a
+    store through a forgotten pointer could not be tracked). The function's own registers and stack slots, where loop
+    counters live (spilled or not), keep theirs.
+    Applied only where states pile up (`widenMemAfter`), e.g. a loop saving a different value into memory on every
+    iteration. Sound: forgetting is. -/
+def widenMem (s : AState) : AState :=
+  { s with argMem := s.argMem.filter (·.2.isPtr) }
+
+/-- States one program counter may take, in one function summary, before ranges in memory are widened. -/
+def widenMemAfter : Nat := 256
+
+/-- States one program counter may take, in one function summary, before all its new states are widened. -/
 def widenAfter : Nat := 4096
 
 /-- Entry states one function may be summarised from before new entry states are widened. -/
 def widenEntriesAfter : Nat := 256
+
+/-- Ranges this small, passed to a callee, are analysed one value at a time. -/
+def splitLimit : Nat := 8
+
+/-- A value worth splitting before a call: a small range in an argument register the callee's decisions depend on,
+    or in the caller's slots a pointer argument shows the callee. Splitting is sound: the cases cover the range. -/
+def splitCandidate (rels : Std.HashMap Nat (Std.HashMap Nat Rel × Bool)) (callee : Nat) (s : AState) :
+    Option (Loc × UInt64 × UInt64) :=
+  let calleeRel := ((rels.getD callee ({}, false)).1.getD callee Rel.all)
+  let small (v : Val) : Option (UInt64 × UInt64) :=
+    match v with
+    | .range lo hi => if (hi - lo).toNat < splitLimit then some (lo, hi) else none
+    | _ => none
+  let fromRegs := [1, 2, 3, 4, 5].findSome? fun i =>
+    if calleeRel.hasReg i then (small (s.reg i)).map fun (lo, hi) => (Loc.reg i, lo, hi) else none
+  let fromSlots := [1, 2, 3, 4, 5].findSome? fun i =>
+    match s.reg i with
+    | .frame fo =>
+      if s.escaped then none else
+      s.slots.findSome? fun (o, v) =>
+        if fo ≤ o && o < fo + argWindow then (small v).map fun (lo, hi) => (Loc.slot o, lo, hi) else none
+    | _ => none
+  fromRegs.orElse fun _ => fromSlots
 
 def bumpNodes (p : Nat × Nat) : Nat × Nat := (p.1 + 1, p.2)
 def bumpEntries (p : Nat × Nat) : Nat × Nat := (p.1, p.2 + 1)
@@ -496,6 +982,8 @@ partial def Code.summarise (c : Code) (fn : Nat) (entry : AState) : M Summary :=
   let rels := (← get).rels
   let entry := forget rels fn fn entry
   let entry := if ((← get).perFn.getD fn (0, 0)).2 ≥ widenEntriesAfter then widen entry else entry
+  if (← get).debugFn == some fn && (← get).debugEntries.size < 64 && !((← get).debugEntries.contains entry) then
+    modify fun m => { m with debugEntries := m.debugEntries.push entry }
   if let some sm := (← get).summaries.get? (fn, entry) then return sm
   if (← get).active.contains (fn, entry) then throw (.recursion fn)
   modify fun m => { m with active := m.active.insert (fn, entry) }
@@ -503,25 +991,58 @@ partial def Code.summarise (c : Code) (fn : Nat) (entry : AState) : M Summary :=
   -- Expand a node: its own cost, its successors, its own effects, and its result if it ends a path.
   let expand : Nat × AState → M (Nat × List (Nat × AState) × Effects × Option Res) := fun (pc, s) => do
     modify fun m => { m with nodes := m.nodes + 1 }
+    if (← get).debugPc == some pc && (← get).debugEntries.size < 40 && !((← get).debugEntries.contains s) then
+      modify fun m => { m with debugEntries := m.debugEntries.push s }
     modify fun m => { m with perFn := m.perFn.insert fn (bumpNodes (m.perFn.getD fn (0, 0))) }
-    if (← get).nodes > nodeBudget then throw .budget
+    if (← get).nodes > (← get).budget then throw .budget
     match c.step pc s with
     | .next succs eff => pure (1, succs.map (fun (p, st) => (p, forget rels fn p st)), eff, none)
     | .call callee st ret =>
-      let sm ← c.summarise callee (calleeEntry st)
-      let (after, eff) := applyWrites st sm.eff.writes sm.eff.escapes
-      let after := [1, 2, 3, 4, 5].foldl (fun a r => a.setReg r .unknown) after
-      let r0 := if sm.r0.isPtr then .unknown else sm.r0
-      pure (1 + sm.cu, [(ret, forget rels fn ret (after.setReg 0 r0))], eff.join { syscalls := sm.eff.syscalls }, none)
+      match splitCandidate rels callee st with
+      | some (loc, lo, hi) =>
+        -- Not an instruction: the same call, once per value of a small range.
+        let cases := (List.range ((hi - lo).toNat + 1)).map fun k => (pc, st.narrow loc (.known (lo + UInt64.ofNat k)))
+        pure (0, cases, {}, none)
+      | none =>
+        let (calleeSt, binds) := calleeEntry st
+        let bind (j : Nat) : Val := (binds.lookup j).getD .unknown
+        let sm ← c.summarise callee calleeSt
+        -- Continue once per way the callee can return (none: it always faults, and the run ends there).
+        let cont : List (Option Out) := [sm.ok, sm.err]
+        let outs : List ((Nat × AState) × Effects) := (cont.filterMap id).map fun (o : Out) =>
+          let (after, eff) := applyWrites st bind o.eff.writes o.eff.escapes o.eff.ptrStores o.eff.mustVals o.eff.clobbers
+          let after := [1, 2, 3, 4, 5].foldl (fun (a : AState) r => a.setReg r Val.unknown) after
+          -- A returned pointer into one of the callee's argument regions is the caller's pointer there; one into the
+          -- callee's own frame dangles.
+          let r0 : Val := match o.r0 with
+            | .arg j off => (bind j).shift off
+            | .within (some j) => (bind j).blur
+            | .frame _ | .within none => .unknown
+            | v => v
+          ((ret, forget rels fn ret (after.setReg 0 r0)), eff)
+        -- What this call does to memory behind our own arguments: both outcomes, joined.
+        let eff : Effects := match outs with
+          | [] => ({} : Effects)
+          | (_, e) :: more => more.foldl (fun (a : Effects) (x : (Nat × AState) × Effects) => a.alt x.2) e
+        -- The callee may write our lost regions through pointers it loads from memory.
+        let eff := eff.join { syscalls := sm.global.syscalls, unbounded := sm.global.unbounded, clobbers := st.lost }
+        let ends : Option Res := if outs.isEmpty then some { cost := 0, ok := none, err := none, global := {} } else none
+        pure (1 + sm.cu, outs.map (·.1), eff, ends)
     | .syscall name st ret =>
       let (after, eff) :=
         match syscallWrites name with
-        | some ws => let (w, e) := syscallResolve st ws; applyWrites st w e
-        | none => applyWrites st [] ([1, 2, 3, 4, 5].filter fun r => (st.reg r).isPtr)
+        | some ws => let (w, e) := syscallResolve st ws; applyWrites st st.reg w e
+        | none => applyWrites st st.reg [] ([1, 2, 3, 4, 5].filter fun r => (st.reg r).isPtr)
       let after := [0, 1, 2, 3, 4, 5].foldl (fun a r => a.setReg r .unknown) after
-      pure (1, [(ret, forget rels fn ret after)], eff.join { syscalls := [name] }, none)
-    | .exit r0 => pure (1, [], {}, some (0, r0, {}))
-    | .fault => pure (1, [], {}, some (0, .unknown, {}))
+      let charge := syscallCharge name st
+      let eff := eff.join { syscalls := [name], unbounded := if charge.isSome then [] else [s!"{name} (pc {pc})"] }
+      pure (1 + charge.getD 0, [(ret, forget rels fn ret after)], eff, none)
+    | .exit r0 =>
+      let out : Out := { r0, eff := {} }
+      pure (1, [], {}, some (if r0 == .known 0 then { cost := 0, ok := some out, err := none, global := {} }
+                                else { cost := 0, ok := none, err := some out, global := {} }))
+    -- A fault ends the whole run: no outcome returns to the caller.
+    | .fault => pure (1, [], {}, some { cost := 0, ok := none, err := none, global := {} })
     | .indirect => throw (.indirect pc)
   let mut done : Std.HashMap (Nat × AState) Res := {}
   -- The successor each finished node's worst case goes through (for the trace).
@@ -544,24 +1065,27 @@ partial def Code.summarise (c : Code) (fn : Nat) (entry : AState) : M Summary :=
       stack := stack.pop
       onStack := onStack.erase node
       pcCount := pcCount.insert node.1 (pcCount.getD node.1 1 - 1)
-      let (rest, r0, e) := best.getD (0, .unknown, {})
-      let result : Res := (own + rest, r0, eff.join e)
+      -- No finished successor (every branch impossible): the run cannot continue here.
+      let result : Res := Res.after own eff (best.getD { cost := 0, ok := none, err := none, global := {} })
       done := done.insert node result
       if stack.size > 0 then
         let (pn, po, pe, ps, pb) := stack[stack.size - 1]!
-        if pb.all (fun b => result.1 > b.1) then via := via.insert pn node
+        if pb.all (fun b => result.cost > b.cost) then via := via.insert pn node
         stack := stack.set! (stack.size - 1) (pn, po, pe, ps, some (match pb with | none => result | some b => b.join result))
       else root := some result
     | nxt :: rest =>
       stack := stack.set! (stack.size - 1) (node, own, eff, rest, best)
       if let some r := done.get? nxt then
-        if best.all (fun b => r.1 > b.1) then via := via.insert node nxt
+        if best.all (fun b => r.cost > b.cost) then via := via.insert node nxt
         stack := stack.set! (stack.size - 1) (node, own, eff, rest, some (match best with | none => r | some b => b.join r))
       else if onStack.contains nxt then
         throw (.loop nxt.1)
       else if pcStates.getD nxt.1 0 ≥ widenAfter && widen nxt.2 != nxt.2 then
         -- Too many states here: continue from the widened state instead (it may already be finished).
         let wide := (nxt.1, widen nxt.2)
+        stack := stack.set! (stack.size - 1) (node, own, eff, wide :: rest, best)
+      else if pcStates.getD nxt.1 0 ≥ widenMemAfter && widenMem nxt.2 != nxt.2 then
+        let wide := (nxt.1, widenMem nxt.2)
         stack := stack.set! (stack.size - 1) (node, own, eff, wide :: rest, best)
       else
         let k := pcCount.getD nxt.1 0
@@ -571,7 +1095,7 @@ partial def Code.summarise (c : Code) (fn : Nat) (entry : AState) : M Summary :=
         stack := stack.push (nxt, o, e, ss, ends)
         onStack := onStack.insert nxt
         pcCount := pcCount.insert nxt.1 (k + 1)
-  if (← get).wantTrace && (← get).trace.isEmpty then
+  if (← get).wantTrace && fn == c.entry && (← get).trace.isEmpty then
     let mut path : Array Nat := #[]
     let mut cur := some start
     while path.size < 100_000 do
@@ -579,8 +1103,8 @@ partial def Code.summarise (c : Code) (fn : Nat) (entry : AState) : M Summary :=
       | none => break
       | some n => path := path.push n.1; cur := via.get? n
     modify fun m => { m with trace := path }
-  let (cu, r0, eff) := root.getD (0, .unknown, {})
-  let sm : Summary := { cu, r0, eff }
+  let r := root.getD { cost := 0, ok := none, err := none, global := {} }
+  let sm : Summary := { cu := r.cost, ok := r.ok, err := r.err, global := r.global }
   modify fun m => { m with summaries := m.summaries.insert (fn, entry) sm, active := m.active.erase (fn, entry) }
   return sm
 
@@ -593,8 +1117,18 @@ def programEntry : AState :=
 
 /-- The worst case of a whole program run from its entry point, the nodes explored, and per function the nodes
     visited and entry states summarised. -/
-def Code.bound (c : Code) (trace := false) : Except Failure Summary × Nat × List (Nat × Nat × Nat) × Array Nat :=
-  let (r, m) := (c.summarise c.entry programEntry).run.run { rels := c.allRelevance, wantTrace := trace }
-  (r, m.nodes, m.perFn.toList.map (fun (f, n, k) => (f, n, k)), m.trace)
+def Code.bound (c : Code) (trace := false) (debugFn : Option Nat := none) (budget : Nat := nodeBudget)
+    (debugPc : Option Nat := none) :
+    Except Failure Summary × Nat × List (Nat × Nat × Nat) × Array Nat × Array AState :=
+  let (r, m) := (c.summarise c.entry programEntry).run.run
+    { rels := c.allRelevance, wantTrace := trace, debugFn, budget, debugPc }
+  (r, m.nodes, m.perFn.toList.map (fun (f, n, k) => (f, n, k)), m.trace, m.debugEntries)
+
+/-- Functions whose summaries let pointer arguments escape or store pointers (for diagnosis). -/
+def Code.escapeReport (c : Code) : List (Nat × List Nat × List Nat × List (Nat × Int × Val)) :=
+  let (_, m) := (c.summarise c.entry programEntry).run.run { rels := c.allRelevance }
+  (m.summaries.toList.filterMap fun ((f, _), sm) =>
+    if sm.eff.escapes.isEmpty && sm.eff.ptrStores.isEmpty then none
+    else some (f, sm.eff.escapes, sm.eff.escapePcs, sm.eff.ptrStores)).eraseDups
 
 end CuBound

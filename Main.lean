@@ -42,7 +42,15 @@ def main (args : List String) : IO UInt32 := do
     IO.println s!"bounded: {bounded.length} of {vs.length}"
     for (f, v) in vs do
       IO.println s!"  fn@{f}{if f == c.entry then " (entry)" else ""}: {describe v}"
-    let (r, nodes, perFn, trace) := c.bound (← IO.getEnv "CU_BOUND_TRACE").isSome
+    if (← IO.getEnv "CU_BOUND_ESCAPES").isSome then
+      for (f, es, pcs, ps) in c.escapeReport do
+        IO.println s!"  escapes fn@{f}: args {es} at pcs {pcs}, pointer stores {repr ps}"
+    let debugFn := (← IO.getEnv "CU_BOUND_DEBUG_FN").bind String.toNat?
+    let budget := ((← IO.getEnv "CU_BOUND_BUDGET").bind String.toNat?).getD nodeBudget
+    let debugPc := (← IO.getEnv "CU_BOUND_DEBUG_PC").bind String.toNat?
+    let (r, nodes, perFn, trace, entries) := c.bound (← IO.getEnv "CU_BOUND_TRACE").isSome debugFn budget debugPc
+    for e in entries do
+      IO.println s!"  entry state of fn@{debugFn.getD 0}: {repr e}"
     unless trace.isEmpty do
       IO.println s!"  worst path of the entry function: {trace.toList}"
     if (← IO.getEnv "CU_BOUND_STATS").isSome then
@@ -50,9 +58,12 @@ def main (args : List String) : IO UInt32 := do
         IO.println s!"  stats fn@{f}: {n} nodes, {k} entry states"
     match r with
     | .ok sm =>
-      IO.println s!"whole program, from the entry point: at most {sm.cu} instructions ({nodes} states explored)"
+      if sm.eff.unbounded.isEmpty then
+        IO.println s!"whole program, from the entry point: at most {sm.cu} compute units, syscall charges included ({nodes} states explored)"
+      else
+        IO.println s!"whole program, from the entry point: at most {sm.cu} compute units, plus what these syscalls charge beyond what this program determines: {", ".intercalate sm.eff.unbounded} ({nodes} states explored)"
       unless sm.eff.syscalls.isEmpty do
-        IO.println s!"  plus the charges of the syscalls it can reach: {", ".intercalate sm.eff.syscalls}"
+        IO.println s!"  syscalls it can reach: {", ".intercalate sm.eff.syscalls}"
     | .error f =>
       let why := match f with
         | .loop pc => s!"a loop at pc {pc} whose counter is not known"
