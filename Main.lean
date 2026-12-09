@@ -15,6 +15,16 @@ def describe : Verdict → String
   | .indirect pc => s!"indirect call (callx) at pc {pc}"
   | .unboundedCallee f => s!"calls fn@{f}, which has no bound"
 
+def why : Failure → String
+  | .loop pc => s!"a loop at pc {pc} whose counter is not known"
+  | .recursion fn => s!"recursion through fn@{fn}"
+  | .indirect pc => s!"an indirect call at pc {pc}"
+  | .budget => "the analysis budget ran out"
+
+/-- The functions being analysed when the analysis failed, outermost first. -/
+def callChain (stack : Array (Nat × Nat)) : String :=
+  " → ".intercalate (stack.toList.map fun (site, f) => s!"fn@{f} (from pc {site})")
+
 /-- `--disasm <program.so> <from> <to>`: the decoded instructions in a range, with their flow. -/
 def disasm (path : String) (lo hi : Nat) : IO UInt32 := do
   match Code.load (← IO.FS.readBinFile path) with
@@ -48,7 +58,7 @@ def main (args : List String) : IO UInt32 := do
     let debugFn := (← IO.getEnv "CU_BOUND_DEBUG_FN").bind String.toNat?
     let budget := ((← IO.getEnv "CU_BOUND_BUDGET").bind String.toNat?).getD nodeBudget
     let debugPc := (← IO.getEnv "CU_BOUND_DEBUG_PC").bind String.toNat?
-    let (r, nodes, perFn, trace, entries, perPc) := c.bound (← IO.getEnv "CU_BOUND_TRACE").isSome debugFn budget debugPc
+    let (r, nodes, perFn, trace, entries, perPc, stack, _) := c.bound (← IO.getEnv "CU_BOUND_TRACE").isSome debugFn budget debugPc
     for e in entries do
       IO.println s!"  entry state of fn@{debugFn.getD 0}: {repr e}"
     unless trace.isEmpty do
@@ -67,10 +77,25 @@ def main (args : List String) : IO UInt32 := do
       unless sm.eff.syscalls.isEmpty do
         IO.println s!"  syscalls it can reach: {", ".intercalate sm.eff.syscalls}"
     | .error f =>
-      let why := match f with
-        | .loop pc => s!"a loop at pc {pc} whose counter is not known"
-        | .recursion fn => s!"recursion through fn@{fn}"
-        | .indirect pc => s!"an indirect call at pc {pc}"
-        | .budget => "the analysis budget ran out"
-      IO.println s!"whole program: no bound ({why}; {nodes} states explored)"
+      IO.println s!"whole program: no bound ({why f}; {nodes} states explored)"
+      IO.println s!"  calls leading there: {callChain stack}"
+    -- Runs that succeed: what a transaction's compute limit must cover. Calls that always fail (a panic, whose message
+    -- formatting goes through indirect calls) are not explored.
+    let (r2, nodes2, _, _, entries2, _, stack2, indirects) := c.bound false debugFn budget debugPc (liveOnly := true)
+    for e in entries2 do
+      IO.println s!"  (runs that succeed) state at {debugFn.getD (debugPc.getD 0)}: {repr e}"
+    match r2 with
+    | .ok sm =>
+      let extra := if sm.eff.unbounded.isEmpty then ", syscall charges included"
+        else s!", plus what these syscalls charge beyond what this program determines: {", ".intercalate sm.eff.unbounded}"
+      match sm.succeeding with
+      | some n =>
+        if n ≥ unknownCost then
+          IO.println s!"runs that succeed: no bound (an indirect call whose target is not known may be on a run that succeeds; indirect calls gone past: {indirects.reverse}; {nodes2} states explored)"
+        else
+          IO.println s!"runs that succeed: at most {n} compute units{extra} ({nodes2} states explored)"
+      | none => IO.println s!"runs that succeed: none can ({nodes2} states explored)"
+    | .error f =>
+      IO.println s!"runs that succeed: no bound ({why f}; {nodes2} states explored)"
+      IO.println s!"  calls leading there: {callChain stack2}"
     return 0

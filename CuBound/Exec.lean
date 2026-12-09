@@ -139,6 +139,21 @@ def Loc.lt : Loc → Loc → Bool
   | .slot _, .reg _ => false
   | .slot a, .slot b => a < b
 
+/-- A 64-bit operation by a constant that a derived register went through (`AState.derived`). -/
+inductive DOp where
+  | add | sub | mul | div | lsh | rsh
+  deriving BEq, Hashable, Repr, Inhabited
+
+def DOp.of? : AluOp → Option DOp
+  | .add => some .add | .sub => some .sub | .mul => some .mul | .div => some .div | .lsh => some .lsh
+  | .rsh => some .rsh | _ => none
+
+def DOp.alu : DOp → AluOp
+  | .add => .add | .sub => .sub | .mul => .mul | .div => .div | .lsh => .lsh | .rsh => .rsh
+
+/-- The longest chain of operations kept in a derivation (a counter changed in a loop would grow it forever). -/
+def derivedMax : Nat := 3
+
 /-- The abstract machine: registers, known 8-byte frame slots (sorted by offset from the entry frame pointer), and
     whether the frame's address has escaped. -/
 structure AState where
@@ -160,6 +175,10 @@ structure AState where
   /-- Argument regions whose address escaped (it is stored where it is not tracked): code may write them through
       pointers not known, so nothing is learnt there any more. The frame's counterpart is `escaped`. -/
   lost : List Nat := []
+  /-- Derivations: register `d` holds `x` (another register) put through 64-bit operations by constants, in order
+      (`mov d, x; sub d, 48; div d, 48`). Dropped when either register is written. A check that narrows `x` narrows
+      `d` too (`AState.rederive`). -/
+  derived : List (Nat × Nat × List (DOp × Bool × UInt64)) := []
   deriving BEq, Hashable, Repr, Inhabited
 
 namespace AState
@@ -184,7 +203,13 @@ def link (s : AState) (dst src : Loc) : AState :=
 
 def setReg (s : AState) (r : Nat) (v : Val) : AState :=
   let s := s.dropLoc (.reg r)
-  { s with regs := s.regs.set! r v, facts := s.facts.filter fun (a, b, _) => a != r && b != r }
+  { s with regs := s.regs.set! r v, facts := s.facts.filter (fun (a, b, _) => a != r && b != r),
+           derived := s.derived.filter fun (d, x, _) => d != r && x != r }
+
+/-- Record that `d` holds `x` put through `ops` (both registers already written as they are now). -/
+def derive (s : AState) (d x : Nat) (ops : List (DOp × Bool × UInt64)) : AState :=
+  if d == x || ops.length > derivedMax then s else
+  { s with derived := ((d, x, ops) :: s.derived.filter (·.1 != d)).mergeSort fun a b => a.1 ≤ b.1 }
 
 /-- What is known about `a = b`, from an earlier comparison. -/
 def fact? (s : AState) (a b : Nat) : Option Bool :=
@@ -397,6 +422,31 @@ def alu (v : SbpfVersion) (w : Width) (op : AluOp) (isImm : Bool) (d s : Val) : 
     | .w64, some a, some b => (some (if swapped then .unknown else rangeAlu op a b), none)
     | _, _, _ => (some .unknown, none)
 
+/-- After a check narrowed some registers: each derived register is narrowed to what its source's value, put through
+    its operations, allows (`none`: no value is left, so the side of the check cannot happen). Sound: the derived
+    register's value is the source's put through the operations, so it lies in both its own value and that image. -/
+def AState.rederive (v : SbpfVersion) (s : AState) : Option AState :=
+  s.derived.foldlM (init := s) fun st (d, x, ops) =>
+    let img : Option Val := ops.foldlM (init := st.reg x) fun acc (o, isImm, k) =>
+      if acc.isPtr then none else (alu v .w64 o.alu isImm acc (.known k)).1
+    match img with
+    | none => some st
+    | some fv =>
+      match fv.bounds, (st.reg d).bounds with
+      | some (flo, fhi), some (dlo, dhi) =>
+        let lo := max flo dlo
+        let hi := min fhi dhi
+        if lo > hi then none else
+        -- Both are sound; the image clamped to the current bounds is kept when it is no wider.
+        match fv.clamp lo.toNat hi.toNat with
+        | none => none
+        | some m =>
+          let width (w : Val) : Nat := match w.lattice with
+            | some (a, b, k) => (b - a) / (max k 1) + 1
+            | none => 2 ^ 64
+          if width m < width (st.reg d) then some (st.narrow (.reg d) m) else some st
+      | _, _ => some st
+
 /-- Refine the destination of a comparison on each side: `some (taken, fallthrough)`, a side `none` when it cannot
     happen, or `none` when no refinement applies. Signed and 32-bit comparisons are refined only when both ranges lie
     where they agree with the unsigned 64-bit order. -/
@@ -564,6 +614,14 @@ def Code.step (c : Code) (pc : Nat) (s : AState) : Step :=
         let s' := match w, op, src with
           | .w64, .mov, .reg r => s'.link (.reg d.val) (.reg r.val)
           | _, _, _ => s'
+        -- Derivations: a 64-bit move starts one; a 64-bit operation by a known amount extends the destination's.
+        let s' := match w, op, src with
+          | .w64, .mov, .reg r => s'.derive d.val r.val []
+          | .w64, _, _ =>
+            match DOp.of? op, operand s src, s.derived.find? (·.1 == d.val) with
+            | some o, .known k, some (_, x, ops) => s'.derive d.val x (ops ++ [(o, src.isImm, k)])
+            | _, _, _ => s'
+          | _, _, _ => s'
         .next [(pc + 1, s')] eff
     | .neg w d =>
       match s.reg d.val with
@@ -677,6 +735,7 @@ def Code.step (c : Code) (pc : Nat) (s : AState) : Step :=
           match rs with
           | some (r, t, f) => (if taken? then t else f).map fun v => st.narrow (.reg r) v
           | none => some st
+        let sideState (taken? : Bool) : Option AState := (sideState taken?).bind (·.rederive c.version)
         let opts : List (Nat × AState) :=
           (match sideState true with | some st => [(taken, note st true)] | none => []) ++
           (match sideState false with | some st => [(pc + 1, note st false)] | none => [])
@@ -865,13 +924,15 @@ def applyWrites (s : AState) (bind : Nat → Val) (writes : List (Nat × Int × 
 structure Out where
   r0 : Val
   eff : Effects
+  /-- The most compute these runs spend, from this point until they return. -/
+  cu : Nat := 0
   deriving Inhabited
 
 /-- Either outcome, or both. -/
 def Out.alt? : Option Out → Option Out → Option Out
   | none, b => b
   | a, none => a
-  | some a, some b => some { r0 := joinRange a.r0 b.r0, eff := a.eff.alt b.eff }
+  | some a, some b => some { r0 := joinRange a.r0 b.r0, eff := a.eff.alt b.eff, cu := max a.cu b.cu }
 
 /-- A function's worst case from one entry state: the most compute any run spends, how its successful runs end
     (`r0 = 0`), how its other returning runs end, and what any run (faulting ones included) reaches: syscalls and
@@ -915,8 +976,23 @@ structure Memo where
   /-- The worst path of the entry function, as program counters (when asked for). -/
   trace : Array Nat := #[]
   wantTrace : Bool := false
+  /-- The functions being analysed, outermost first, with the call sites into them (for reporting a failure). -/
+  callStack : Array (Nat × Nat) := #[]
+  /-- The call site being expanded (for `callStack`). -/
+  callSite : Nat := 0
+  /-- Only runs that return matter (`Code.boundSucceeding`): a call to a function that can never return ends the
+      path unexplored. -/
+  liveOnly : Bool := false
+  /-- The functions that can return (`Code.returning`). -/
+  returns : Std.HashSet Nat := {}
+  /-- Indirect calls not resolved, gone past with an unknown cost (only when `liveOnly`). -/
+  indirects : List Nat := []
   /-- Control relevance per function: per pc, and whether all slots are kept. -/
   rels : Std.HashMap Nat (Std.HashMap Nat Rel × Bool) := {}
+
+/-- The cost of an indirect call whose target is not known, when only runs that return matter: more than any run can
+    spend, so a bound at least this large means such a call may be on a successful run (`Summary.succeeding`). -/
+def unknownCost : Nat := 2 ^ 60
 
 /-- The most nodes the analysis visits before giving up. -/
 def nodeBudget : Nat := 20_000_000
@@ -942,11 +1018,12 @@ def Res.join (a b : Res) : Res :=
 def Effects.split (e : Effects) : Effects × Effects :=
   ({ e with syscalls := [], unbounded := [] }, { syscalls := e.syscalls, unbounded := e.unbounded })
 
-/-- A node with its own cost and effects, then `r`. -/
-def Res.after (own : Nat) (eff : Effects) (r : Res) : Res :=
+/-- A node with its own cost and effects, then `r`. `live` is its own cost on runs that go on (at a call: the most
+    the callee spends on runs that return, less than `own` when its worst runs fail). -/
+def Res.after (own live : Nat) (eff : Effects) (r : Res) : Res :=
   let (mem, reach) := eff.split
-  { cost := own + r.cost, ok := r.ok.map fun o => { o with eff := mem.seq o.eff },
-    err := r.err.map fun o => { o with eff := mem.seq o.eff }, global := reach.join r.global }
+  { cost := own + r.cost, ok := r.ok.map fun o => { o with eff := mem.seq o.eff, cu := live + o.cu },
+    err := r.err.map fun o => { o with eff := mem.seq o.eff, cu := live + o.cu }, global := reach.join r.global }
 
 abbrev M := ExceptT Failure (StateM Memo)
 
@@ -979,7 +1056,9 @@ def forget (rels : Std.HashMap Nat (Std.HashMap Nat Rel × Bool)) (fn pc : Nat) 
       | .reg i => i == 10 || r.hasReg i || ((s.reg i).isPtr && r.isLive i)
       | .slot o => allSlots || r.hasSlot o || slots.any (·.1 == o)
     let eqs := (s.eqs.map (·.filter keepLoc)).filter (·.length ≥ 2)
-    { s with regs, slots, eqs }
+    -- A derivation matters while both registers can influence a decision.
+    let derived := s.derived.filter fun (d, x, _) => r.hasReg d && r.hasReg x
+    { s with regs, slots, eqs, derived }
 
 /-- Widening: wide ranges become unknown (known values, small ranges, pointers and the frame are kept). Applied where states pile up, so
     values that vary without bound (a read position advanced by data) stop multiplying states. Sound: unknown contains
@@ -1057,10 +1136,11 @@ partial def Code.summarise (c : Code) (fn : Nat) (entry : AState) : M Summary :=
     modify fun m => { m with debugEntries := (m.debugEntries.push entry).extract (m.debugEntries.size + 1 - 64) (m.debugEntries.size + 1) }
   if let some sm := (← get).summaries.get? (fn, entry) then return sm
   if (← get).active.contains (fn, entry) then throw (.recursion fn)
-  modify fun m => { m with active := m.active.insert (fn, entry) }
+  modify fun m => { m with active := m.active.insert (fn, entry), callStack := m.callStack.push (m.callSite, fn) }
   modify fun m => { m with perFn := m.perFn.insert fn (bumpEntries (m.perFn.getD fn (0, 0))) }
-  -- Expand a node: its own cost, its successors, its own effects, and its result if it ends a path.
-  let expand : Nat × AState → M (Nat × List (Nat × AState) × Effects × Option Res) := fun (pc, s) => do
+  -- Expand a node: its own cost (on any run, and on runs that go on), its successors, its own effects, and its
+  -- result if it ends a path.
+  let expand : Nat × AState → M ((Nat × Nat) × List (Nat × AState) × Effects × Option Res) := fun (pc, s) => do
     modify fun m => { m with nodes := m.nodes + 1 }
     -- The last 40 distinct states seen here.
     if (← get).debugPc == some pc && !((← get).debugEntries.contains s) then
@@ -1069,16 +1149,20 @@ partial def Code.summarise (c : Code) (fn : Nat) (entry : AState) : M Summary :=
                              perPc := m.perPc.insert pc (m.perPc.getD pc 0 + 1) }
     if (← get).nodes > (← get).budget then throw .budget
     match c.step pc s with
-    | .next succs eff => pure (1, succs.map (fun (p, st) => (p, forget rels fn p st)), eff, none)
+    | .next succs eff => pure ((1, 1), succs.map (fun (p, st) => (p, forget rels fn p st)), eff, none)
     | .call callee st ret =>
+      -- Only runs that return matter, and every run through this call fails: it ends here.
+      if (← get).liveOnly && !(← get).returns.contains callee then
+        return ((1, 1), [], {}, some { cost := 0, ok := none, err := none, global := {} })
       match splitCandidate rels callee st with
       | some (loc, vs) =>
         -- Not an instruction: the same call, once per value of a small range.
         let cases := vs.map fun v => (pc, st.narrow loc (.known v))
-        pure (0, cases, {}, none)
+        pure ((0, 0), cases, {}, none)
       | none =>
         let (calleeSt, binds) := calleeEntry st
         let bind (j : Nat) : Val := (binds.lookup j).getD .unknown
+        modify fun m => { m with callSite := pc }
         let sm ← c.summarise callee calleeSt
         -- Continue once per way the callee can return (none: it always faults, and the run ends there).
         let cont : List (Option Out) := [sm.ok, sm.err]
@@ -1100,7 +1184,8 @@ partial def Code.summarise (c : Code) (fn : Nat) (entry : AState) : M Summary :=
         -- The callee may write our lost regions through pointers it loads from memory.
         let eff := eff.join { syscalls := sm.global.syscalls, unbounded := sm.global.unbounded, clobbers := st.lost }
         let ends : Option Res := if outs.isEmpty then some { cost := 0, ok := none, err := none, global := {} } else none
-        pure (1 + sm.cu, outs.map (·.1), eff, ends)
+        let live := max ((sm.ok.map (·.cu)).getD 0) ((sm.err.map (·.cu)).getD 0)
+        pure ((1 + sm.cu, 1 + live), outs.map (·.1), eff, ends)
     | .syscall name st ret =>
       let (after, eff) :=
         match syscallWrites name with
@@ -1112,16 +1197,25 @@ partial def Code.summarise (c : Code) (fn : Nat) (entry : AState) : M Summary :=
       -- `abort` and `sol_panic_` always fail (`Svm/Spec/Syscall/Util.lean`): the run ends there. Compiled code puts
       -- the next function right after a call that never returns, so continuing would run into it.
       if name == "abort" || name == "sol_panic_" then
-        pure (1 + charge.getD 0, [], eff, some { cost := 0, ok := none, err := none, global := {} })
+        pure ((1 + charge.getD 0, 1 + charge.getD 0), [], eff, some { cost := 0, ok := none, err := none, global := {} })
       else
-        pure (1 + charge.getD 0, [(ret, forget rels fn ret after)], eff, none)
+        pure ((1 + charge.getD 0, 1 + charge.getD 0), [(ret, forget rels fn ret after)], eff, none)
     | .exit r0 =>
       let out : Out := { r0, eff := {} }
-      pure (1, [], {}, some (if r0 == .known 0 then { cost := 0, ok := some out, err := none, global := {} }
+      pure ((1, 1), [], {}, some (if r0 == .known 0 then { cost := 0, ok := some out, err := none, global := {} }
                                 else { cost := 0, ok := none, err := some out, global := {} }))
     -- A fault ends the whole run: no outcome returns to the caller.
-    | .fault => pure (1, [], {}, some { cost := 0, ok := none, err := none, global := {} })
-    | .indirect => throw (.indirect pc)
+    | .fault => pure ((1, 1), [], {}, some { cost := 0, ok := none, err := none, global := {} })
+    | .indirect =>
+      if !(← get).liveOnly then throw (.indirect pc) else
+      -- Only runs that return matter: go past the call at a cost more than any run can spend, so a successful run
+      -- through it leaves no bound, while one that fails later does not matter. The callee does what an unmodelled
+      -- syscall may: write wherever the pointers it is given reach, and the regions already lost.
+      modify fun m => { m with indirects := (pc :: m.indirects).eraseDups }
+      let (after, eff) := applyWrites s s.reg [] ([1, 2, 3, 4, 5].filter fun r => (s.reg r).isPtr)
+      let eff := eff.join { clobbers := s.lost }
+      let after := [0, 1, 2, 3, 4, 5].foldl (fun a r => a.setReg r .unknown) after
+      pure ((unknownCost, unknownCost), [(pc + 1, forget rels fn (pc + 1) after)], eff, none)
   let mut done : Std.HashMap (Nat × AState) Res := {}
   -- The successor each finished node's worst case goes through (for the trace).
   let mut via : Std.HashMap (Nat × AState) (Nat × AState) := {}
@@ -1131,7 +1225,7 @@ partial def Code.summarise (c : Code) (fn : Nat) (entry : AState) : M Summary :=
   -- The caller's memory as the first state at each program counter saw it.
   let mut pcMem : Std.HashMap Nat (List ((Nat × Int) × Val)) := {}
   -- Frames: node, own cost, own effects, successors left, best result over finished successors.
-  let mut stack : Array ((Nat × AState) × Nat × Effects × List (Nat × AState) × Option Res) := #[]
+  let mut stack : Array ((Nat × AState) × (Nat × Nat) × Effects × List (Nat × AState) × Option Res) := #[]
   let mut root : Option Res := none
   let start := (fn, entry)
   let (own, succs, eff, ends) ← expand start
@@ -1146,7 +1240,7 @@ partial def Code.summarise (c : Code) (fn : Nat) (entry : AState) : M Summary :=
       onStack := onStack.erase node
       pcCount := pcCount.insert node.1 (pcCount.getD node.1 1 - 1)
       -- No finished successor (every branch impossible): the run cannot continue here.
-      let result : Res := Res.after own eff (best.getD { cost := 0, ok := none, err := none, global := {} })
+      let result : Res := Res.after own.1 own.2 eff (best.getD { cost := 0, ok := none, err := none, global := {} })
       done := done.insert node result
       if stack.size > 0 then
         let (pn, po, pe, ps, pb) := stack[stack.size - 1]!
@@ -1186,7 +1280,8 @@ partial def Code.summarise (c : Code) (fn : Nat) (entry : AState) : M Summary :=
     modify fun m => { m with trace := path }
   let r := root.getD { cost := 0, ok := none, err := none, global := {} }
   let sm : Summary := { cu := r.cost, ok := r.ok, err := r.err, global := r.global }
-  modify fun m => { m with summaries := m.summaries.insert (fn, entry) sm, active := m.active.erase (fn, entry) }
+  modify fun m => { m with summaries := m.summaries.insert (fn, entry) sm, active := m.active.erase (fn, entry),
+                           callStack := m.callStack.pop }
   return sm
 
 /-- The program's entry state, as the VM sets it up (`Program.initState`): `r1` the start of the input region, `r2`
@@ -1199,11 +1294,23 @@ def programEntry : AState :=
 /-- The worst case of a whole program run from its entry point, the nodes explored, and per function the nodes
     visited and entry states summarised. -/
 def Code.bound (c : Code) (trace := false) (debugFn : Option Nat := none) (budget : Nat := nodeBudget)
-    (debugPc : Option Nat := none) :
-    Except Failure Summary × Nat × List (Nat × Nat × Nat) × Array Nat × Array AState × List (Nat × Nat) :=
+    (debugPc : Option Nat := none) (liveOnly := false) :
+    Except Failure Summary × Nat × List (Nat × Nat × Nat) × Array Nat × Array AState × List (Nat × Nat) ×
+      Array (Nat × Nat) × List Nat :=
   let (r, m) := (c.summarise c.entry programEntry).run.run
-    { rels := c.allRelevance, wantTrace := trace, debugFn, budget, debugPc }
-  (r, m.nodes, m.perFn.toList.map (fun (f, n, k) => (f, n, k)), m.trace, m.debugEntries, m.perPc.toList)
+    { rels := c.allRelevance, wantTrace := trace, debugFn, budget, debugPc, liveOnly,
+      returns := if liveOnly then c.returning else {} }
+  (r, m.nodes, m.perFn.toList.map (fun (f, n, k) => (f, n, k)), m.trace, m.debugEntries, m.perPc.toList, m.callStack, m.indirects)
+
+/-- The most compute a successful run spends: one that ends with `exit` and `r0 = 0`. A run that fails (a fault, an
+    abort, a panic, an error code, or running out of compute) fails under any compute limit, so this is the limit
+    that every transaction that can succeed needs. `none`: no run can succeed. -/
+def Summary.succeeding (s : Summary) : Option Nat :=
+  let mayBeZero (v : Val) : Bool := match v.bounds with | some (lo, _) => lo == 0 | none => true
+  let errs := match s.err with | some o => if mayBeZero o.r0 then some o.cu else none | none => none
+  match s.ok.map (·.cu), errs with
+  | some a, some b => some (max a b)
+  | a, b => a.orElse fun _ => b
 
 /-- Functions whose summaries let pointer arguments escape or store pointers (for diagnosis). -/
 def Code.escapeReport (c : Code) : List (Nat × List Nat × List Nat × List (Nat × Int × Val)) :=
